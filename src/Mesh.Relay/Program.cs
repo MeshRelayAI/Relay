@@ -43,7 +43,7 @@ IRelayStore store = string.IsNullOrWhiteSpace(cosmosConn)
     ? new InMemoryRelayStore(clock)
     : new CosmosRelayStore(cosmosConn, Config(builder.Configuration, "COSMOS_DB", "Cosmos:Database") ?? "mesh");
 
-// Messages v2: the opt-in inbox, usage counters and admin audit log live in the same Cosmos account
+// Messages v2: the inbox, usage counters and admin audit log live in the same Cosmos account
 // (or in memory for a single instance without Cosmos).
 var messagingOptions = RelayMessagingOptions.FromConfiguration(name => Config(builder.Configuration, name, name));
 IInboxStore inboxStore = store as CosmosRelayStore ?? (IInboxStore)new InMemoryMessagingStore(clock);

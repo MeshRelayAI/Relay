@@ -17,7 +17,7 @@ public sealed partial class CosmosRelayStore : IInboxStore, IRelayAdminStore
     {
         var key = NormalizeHandle(handle);
         if (await GetHandleAsync(key, ct).ConfigureAwait(false) is null) return false;
-        await MutateHandleAsync(key, doc => doc.InboxEnabled = enabled, ct).ConfigureAwait(false);
+        await MutateHandleAsync(key, doc => doc.InboxDisabled = !enabled, ct).ConfigureAwait(false);
         return true;
     }
 

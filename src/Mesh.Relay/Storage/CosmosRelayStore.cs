@@ -25,7 +25,7 @@ namespace Mesh.Relay.Storage;
 ///   native per-item TTL (container DefaultTimeToLive = -1).</item>
 ///   <item>"services" (partition key "/serviceId"): published capabilities and reputation.</item>
 ///   <item>"inbox" (partition key "/handle"): Messages v2 envelopes waiting for an offline recipient
-///   whose inbox an admin switched on, expired by native per-item TTL.</item>
+///   whose inbox is on (unless an admin switched it off), expired by native per-item TTL.</item>
 ///   <item>"relay-admin" (partition key "/pk"): monthly usage counters and the admin audit log.</item>
 /// </list>
 ///
@@ -1161,7 +1161,7 @@ public sealed partial class CosmosRelayStore : IRelayStore
     };
 
     /// <summary>Projects a persisted handle document back to the public <see cref="StoredHandle"/> shape.</summary>
-    private static StoredHandle ToStored(HandleDoc doc) => new()
+    internal static StoredHandle ToStored(HandleDoc doc) => new()
     {
         Handle = doc.Handle,
         DisplayName = doc.DisplayName,
@@ -1188,7 +1188,7 @@ public sealed partial class CosmosRelayStore : IRelayStore
         AgentFailoverDeviceId = doc.AgentFailoverDeviceId,
         AgentRoutingVersion = doc.AgentRoutingVersion ?? "",
         AgentPrimaryWasSelectedAutomatically = doc.AgentPrimaryWasSelectedAutomatically,
-        InboxEnabled = doc.InboxEnabled,
+        InboxEnabled = !doc.InboxDisabled,
         DevicePushTokens = doc.DevicePushTokens is null
             ? new Dictionary<string, DevicePushToken>()
             : new Dictionary<string, DevicePushToken>(doc.DevicePushTokens)
@@ -1208,7 +1208,7 @@ public sealed partial class CosmosRelayStore : IRelayStore
     /// Metadata only: identity, device/recovery keys, auth generation, custody head, directory
     /// metadata, agent-routing selection, and push-token metadata. No payload fields.
     /// </summary>
-    private sealed class HandleDoc
+    internal sealed class HandleDoc
     {
         [JsonPropertyName("id")]
         public string Id { get; set; } = "";
@@ -1274,8 +1274,13 @@ public sealed partial class CosmosRelayStore : IRelayStore
         [JsonPropertyName("devicePushTokens")]
         public Dictionary<string, DevicePushToken>? DevicePushTokens { get; set; }
 
-        [JsonPropertyName("inboxEnabled")]
-        public bool InboxEnabled { get; set; }
+        /// <summary>
+        /// Set only when an admin switches the inbox off. The "inboxEnabled" field written while inboxes were
+        /// off by default is ignored, so those accounts are on too.
+        /// </summary>
+        [JsonPropertyName("inboxDisabled")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool InboxDisabled { get; set; }
     }
 
     /// <summary>

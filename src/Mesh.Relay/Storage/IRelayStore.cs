@@ -77,9 +77,9 @@ public sealed class StoredHandle
 
     /// <summary>
     /// Messages v2: whether the relay may keep encrypted messages for this account while none of its
-    /// devices is online. Off by default; only a relay admin can switch it on.
+    /// devices is online. On by default; a relay admin can switch it off.
     /// </summary>
-    public bool InboxEnabled { get; set; }
+    public bool InboxEnabled { get; set; } = true;
 
     /// <summary>
     /// Push tokens keyed by stable device id, used to wake a backgrounded device via APNs/FCM.

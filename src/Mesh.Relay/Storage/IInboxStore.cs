@@ -40,8 +40,8 @@ public sealed record InboxDeleteResult(int Deleted, double RequestUnits);
 public sealed record InboxStats(int Count, long Bytes);
 
 /// <summary>
-/// The opt-in Messages v2 inbox. Items expire after their TTL and are deleted when a recipient device
-/// collects them. Only accounts an admin switched on may receive into it.
+/// The Messages v2 inbox. Items expire after their TTL and are deleted when a recipient device
+/// collects them. Nothing is stored for an account whose inbox an admin switched off.
 /// </summary>
 public interface IInboxStore
 {

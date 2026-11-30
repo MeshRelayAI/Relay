@@ -5,8 +5,8 @@ namespace Mesh.Relay;
 /// <summary>
 /// What this relay offers, served on /health. <see cref="OnlineOnly"/> and
 /// <see cref="DurablePayloadStorage"/> describe Protocol 9 replication: frames are forwarded live and
-/// never stored. <see cref="MessageInbox"/> is the one exception: an admin can switch on, per account,
-/// a short-lived inbox for encrypted Messages v2 envelopes.
+/// never stored. <see cref="MessageInbox"/> is the one exception: a short-lived inbox for encrypted
+/// Messages v2 envelopes, on for every account unless an admin switches it off.
 /// </summary>
 public sealed record RelayTransportCapabilities(
     int ProtocolVersion,
