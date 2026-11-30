@@ -9,6 +9,7 @@ using Mesh.Relay.Hub;
 #if MESH_TEST_RELAY_FAULTS
 using Mesh.Relay.LiveFaults;
 #endif
+using Mesh.Relay.Messages;
 using Mesh.Relay.Push;
 using Mesh.Relay.Observability;
 using Mesh.Relay.Quota;
@@ -41,6 +42,12 @@ var metadataStorage = !string.IsNullOrWhiteSpace(cosmosConn);
 IRelayStore store = string.IsNullOrWhiteSpace(cosmosConn)
     ? new InMemoryRelayStore(clock)
     : new CosmosRelayStore(cosmosConn, Config(builder.Configuration, "COSMOS_DB", "Cosmos:Database") ?? "mesh");
+
+// Messages v2: the opt-in inbox, usage counters and admin audit log live in the same Cosmos account
+// (or in memory for a single instance without Cosmos).
+var messagingOptions = RelayMessagingOptions.FromConfiguration(name => Config(builder.Configuration, name, name));
+IInboxStore inboxStore = store as CosmosRelayStore ?? (IInboxStore)new InMemoryMessagingStore(clock);
+IRelayAdminStore adminStore = (IRelayAdminStore)inboxStore;
 
 // Protocol 9 is online-only: attachments are opaque end-to-end-encrypted frames forwarded over the
 // hub exactly like any other payload. The relay never persists attachment ciphertext, so there is no
@@ -114,6 +121,7 @@ builder.Services.AddSingleton<IMessageRateLimiter>(messageRateLimiter);
 builder.Services.AddSingleton<ConnectionRegistry>();
 builder.Services.AddSingleton<MeshRouter>();
 builder.Services.AddSingleton<RelayFrameDedup>();
+builder.Services.AddRelayMessaging(messagingOptions, inboxStore, adminStore);
 #if MESH_TEST_RELAY_FAULTS
 builder.Services.AddSingleton(liveFaultStore);
 builder.Services.AddSingleton<LiveFaultHandshakeObserver>();
@@ -178,7 +186,7 @@ await backplane.StartAsync((toHandle, deliveryJson) =>
     router.DeliverFromBackplaneAsync(toHandle, deliveryJson));
 
 // ---- Health ---------------------------------------------------------------
-var transportCapabilities = Mesh.Relay.RelayTransportCapabilities.Protocol9(metadataStorage);
+var transportCapabilities = Mesh.Relay.RelayTransportCapabilities.Current(metadataStorage);
 app.MapGet("/", () => Results.Ok(new
 {
     service = "Mesh.Relay",
@@ -686,18 +694,26 @@ app.MapGet("/handles/{handle}", async (string handle) =>
 #if MESH_TEST_RELAY_FAULTS
     app.Services.GetRequiredService<LiveFaultAuthorityObserver>().Record(rec);
 #endif
-    var online = await backplane.GetInstanceForAsync(key) is not null;
+    // Presence is private: anyone may read the public keys, nobody learns whether the account is online.
     return Results.Ok(new HandleInfo(
-        rec.Handle, rec.DisplayName, rec.DevicePublicKeys, online, rec.RegisteredAt,
+        rec.Handle, rec.DisplayName, rec.DevicePublicKeys, false, rec.RegisteredAt,
         rec.AuthGeneration, rec.CustodyHead, rec.CustodyAuthority));
 });
 
 // Per-device directory: metadata is durable, while online state comes from cross-replica presence.
-app.MapGet("/handles/{handle}/devices", async (string handle) =>
+// Device names, platforms and online state are private to the account: the request must be signed
+// by one of its own devices (OwnerRequestProtocol).
+app.MapGet("/handles/{handle}/devices", async (HttpContext ctx, string handle) =>
 {
     var key = Normalize(handle);
     var rec = await store.GetHandleAsync(key);
     if (rec is null) return Results.NotFound();
+    if (!OwnerRequestVerifier.IsValid(
+            ctx.Request.Headers[OwnerRequestProtocol.KeyHeader].ToString(),
+            ctx.Request.Headers[OwnerRequestProtocol.TimeHeader].ToString(),
+            ctx.Request.Headers[OwnerRequestProtocol.SignatureHeader].ToString(),
+            rec, OwnerRequestProtocol.DevicesPurpose, DateTimeOffset.UtcNow))
+        return Results.Unauthorized();
 
     var deviceIds = rec.DevicePublicKeys
         .Select(pubkey => DeviceProtocol.DeviceId(pubkey))
@@ -893,6 +909,7 @@ app.MapDelete("/handles/{handle}", async (string handle, [Microsoft.AspNetCore.M
     }
 
     var removed = await store.DeleteHandleAsync(key);
+    await inboxStore.DeleteAllAsync(key);
     await backplane.ClearPresenceAsync(key);
     app.Logger.LogInformation("handle deleted: {Handle}", key);
     return removed ? Results.Ok(new { deleted = key }) : Results.NotFound();

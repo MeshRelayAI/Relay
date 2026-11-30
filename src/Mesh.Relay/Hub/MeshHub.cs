@@ -5,6 +5,7 @@ using Mesh.Relay.Backplane;
 #if MESH_TEST_RELAY_FAULTS
 using Mesh.Relay.LiveFaults;
 #endif
+using Mesh.Relay.Messages;
 using Mesh.Relay.Observability;
 using Mesh.Relay.Push;
 using Mesh.Relay.RateLimiting;
@@ -44,6 +45,8 @@ public sealed class MeshHub(
     PushDispatcher push,
     RelayMetrics metrics,
     TimeProvider clock,
+    RelayMessaging messaging,
+    RelayAdminCenter adminCenter,
 #if MESH_TEST_RELAY_FAULTS
     LiveFaultStore liveFaults,
     LiveFaultHandshakeObserver handshakeObserver,
@@ -52,20 +55,7 @@ public sealed class MeshHub(
     ILogger<MeshHub> logger) : Microsoft.AspNetCore.SignalR.Hub
 {
     private static readonly TimeSpan PresenceTtl = TimeSpan.FromSeconds(30);
-    private static readonly HashSet<string> OnlineControlKinds = new(StringComparer.Ordinal)
-    {
-        MeshKinds.AtomicAgentRequest,
-        MeshKinds.AtomicAgentResponse,
-        MeshKinds.ServiceRequest,
-        MeshKinds.ServiceResponse,
-        MeshKinds.Receipt,
-        MeshKinds.Report,
-        MeshKinds.TopicRunRequest,
-        MeshKinds.TopicRunUpdate,
-        MeshKinds.TopicRunCancel,
-        MeshKinds.AttachmentChunk,
-        MeshKinds.TopicAttachmentChunk
-    };
+    private static readonly IReadOnlySet<string> OnlineControlKinds = MeshKinds.OnlineControl;
 
     public override async Task OnConnectedAsync()
     {
@@ -220,6 +210,9 @@ public sealed class MeshHub(
 
         var pushClass = OnlinePushClasses.IsKnown(frame.PushClass) ? frame.PushClass : OnlinePushClasses.Normal;
         var toHandle = Normalize(frame.ToHandle);
+        // Messages v2: Protocol 9 replication runs only between one account's own devices.
+        if (!string.Equals(toHandle, connection.Handle, StringComparison.Ordinal))
+            return new OnlineRelaySendResult(false, OnlineRelaySendCodes.CrossAccount);
         var directed = !string.IsNullOrWhiteSpace(frame.ToDevice);
 #if MESH_TEST_RELAY_FAULTS
         if (directed)
@@ -311,6 +304,9 @@ public sealed class MeshHub(
             || string.IsNullOrWhiteSpace(request.WakeId)
             || request.WakeId.Length > 128)
             return new OnlineWakeResult(false, OnlineWakeCodes.Invalid);
+        // Contacts are woken only when the relay holds or tries a v2 message for them.
+        if (!string.Equals(Normalize(request.ToHandle), connection.Handle, StringComparison.Ordinal))
+            return new OnlineWakeResult(false, OnlineWakeCodes.CrossAccount);
 
         var (decision, policy) = await rateLimiter.TryAcquireAsync(
             connection.Handle, MessageRateBucket.Direct, Context.ConnectionAborted);
@@ -365,7 +361,7 @@ public sealed class MeshHub(
     /// <summary>
     /// Routes an encrypted control envelope only while the target is online. This is not a message
     /// queue: the relay never stores the envelope and returns not_online when no target socket exists.
-    /// Durable human messages and history use the Protocol 9 replication journal instead.
+    /// Messages between accounts use SendMessage (Messages v2); one account's history uses Protocol 9.
     /// </summary>
     public async Task<MeshSendResult> SendEnvelope(MeshEnvelope env)
     {
@@ -477,6 +473,71 @@ public sealed class MeshHub(
     }
 
     public Task<MeshSendResult> SendEphemeralEnvelope(MeshEnvelope env) => SendEnvelope(env);
+
+    // ---- Messages v2 ------------------------------------------------------------------------------
+
+    /// <summary>Sends a v2 envelope to another account: live, into its inbox, or not_online.</summary>
+    public async Task<MessageV2SendResult> SendMessage(MessageV2Envelope envelope)
+    {
+        var (connection, _, revoked) = await GetAuthorizedConnectionAsync();
+        if (revoked) return MessageV2SendResult.Reject(MessageV2SendCodes.DeviceRevoked);
+        if (connection?.Handle is null || connection.DeviceId is null)
+            return MessageV2SendResult.Reject(MessageV2SendCodes.Unauthenticated);
+        return await messaging.SendAsync(connection.Handle, connection.DeviceId, envelope, Context.ConnectionAborted);
+    }
+
+    /// <summary>Returns inbox items addressed to the calling device. They stay until acknowledged.</summary>
+    public async Task<MessageV2InboxBatch> CollectInbox(int max)
+    {
+        var (connection, _, _) = await GetAuthorizedConnectionAsync();
+        if (connection?.Handle is null || connection.DeviceId is null)
+            return new MessageV2InboxBatch(Array.Empty<MessageV2Delivery>(), false);
+        return await messaging.CollectAsync(connection.Handle, connection.DeviceId, max, Context.ConnectionAborted);
+    }
+
+    /// <summary>Deletes collected inbox items addressed to the calling device.</summary>
+    public async Task<int> AckInbox(string[] ids)
+    {
+        var (connection, _, _) = await GetAuthorizedConnectionAsync();
+        if (connection?.Handle is null || connection.DeviceId is null) return 0;
+        return await messaging.AckAsync(connection.Handle, connection.DeviceId, ids, Context.ConnectionAborted);
+    }
+
+    // ---- Relay admin center -----------------------------------------------------------------------
+
+    /// <summary>Whether the caller is a relay admin, its recovery fingerprint and its own inbox state.</summary>
+    public async Task<RelayAdminStatus> AdminStatus()
+    {
+        var (_, registration, _) = await GetAuthorizedConnectionAsync();
+        if (registration is null) throw new HubException("Not signed in.");
+        return adminCenter.Status(registration);
+    }
+
+    public async Task<RelayAdminAccountPage> AdminListAccounts(string? query, string? cursor, int max)
+    {
+        await RequireAdminAsync();
+        return await adminCenter.ListAsync(query, cursor, max, Context.ConnectionAborted);
+    }
+
+    public async Task<RelayAdminSetInboxResult> AdminSetInbox(string handle, bool enabled)
+    {
+        var (connection, registration) = await RequireAdminAsync();
+        return await adminCenter.SetInboxAsync(registration, connection.DeviceId!, handle, enabled, Context.ConnectionAborted);
+    }
+
+    public async Task<IReadOnlyList<RelayAdminAuditEntry>> AdminAudit(int max)
+    {
+        await RequireAdminAsync();
+        return await adminCenter.AuditAsync(max, Context.ConnectionAborted);
+    }
+
+    private async Task<(ConnectionRegistry.ConnState Connection, StoredHandle Registration)> RequireAdminAsync()
+    {
+        var (connection, registration, _) = await GetAuthorizedConnectionAsync();
+        if (connection is null || registration is null || !adminCenter.IsAdmin(registration))
+            throw new HubException("Not a relay admin.");
+        return (connection, registration);
+    }
 
 #if MESH_TEST_RELAY_FAULTS
     private OnlineRelaySendResult? ApplyOnlineFrameFault(
@@ -609,6 +670,8 @@ public sealed class MeshHub(
         {
             var handle = Normalize(raw);
             if (string.IsNullOrWhiteSpace(handle)) continue;
+            // Presence is private: an account sees only its own devices.
+            if (!string.Equals(handle, connection.Handle, StringComparison.Ordinal)) continue;
             var devices = await OnlineDevicesAsync(handle);
             result.Add(new OnlineHandlePresence(handle, devices.Count > 0, devices));
         }

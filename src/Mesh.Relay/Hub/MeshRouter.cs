@@ -36,6 +36,7 @@ public sealed class MeshRouter(
     private readonly TimeProvider clock = timeProvider ?? TimeProvider.System;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private sealed record ControlBackplanePayload(MeshEnvelope ControlEnvelope);
+    private sealed record MessageBackplanePayload(MessageV2Delivery MessageV2, string ToDevice);
     private sealed record PreviewBackplanePayload(
         NotificationWakeRoute PreviewRoute, NotificationPreviewRequest PreviewRequest);
 
@@ -151,6 +152,19 @@ public sealed class MeshRouter(
     /// </summary>
     public async Task<BackplaneDeliveryReceipt> DeliverFromBackplaneAsync(string handle, string deliveryJson)
     {
+        try
+        {
+            var message = JsonSerializer.Deserialize<MessageBackplanePayload>(deliveryJson, Json);
+            if (message?.MessageV2 is not null && !string.IsNullOrWhiteSpace(message.ToDevice))
+                return await DeliverMessageLocalAsync(handle, message.ToDevice, message.MessageV2) > 0
+                    ? BackplaneDeliveryReceipt.Delivered
+                    : BackplaneDeliveryReceipt.NotDelivered;
+        }
+        catch (JsonException)
+        {
+            return BackplaneDeliveryReceipt.NotDelivered;
+        }
+
         PreviewBackplanePayload? preview;
         try { preview = JsonSerializer.Deserialize<PreviewBackplanePayload>(deliveryJson, Json); }
         catch (JsonException) { return BackplaneDeliveryReceipt.NotDelivered; }
@@ -223,6 +237,51 @@ public sealed class MeshRouter(
 
         var deliveryJson = JsonSerializer.Serialize(delivery, Json);
         var outcome = (await backplane.PublishToOwnerAsync(owner, normalized, deliveryJson, ct)).Outcome;
+        if (outcome == BackplaneDeliveryOutcome.Delivered)
+            metrics.BackplaneForwarded();
+        return outcome;
+    }
+
+    /// <summary>Delivers a Messages v2 envelope to one device's authenticated local sockets.</summary>
+    public async Task<int> DeliverMessageLocalAsync(string handle, string deviceId, MessageV2Delivery delivery)
+    {
+        var delivered = 0;
+        foreach (var connectionId in registry.ConnectionsForDevice(Normalize(handle), deviceId))
+        {
+            var state = registry.Get(connectionId);
+            if (state is not { Authenticated: true }) continue;
+            if (!state.TryReserveOutbound()) continue;
+            try
+            {
+                await hub.Clients.Client(connectionId).SendAsync(MessagesV2Protocol.Deliver, delivery);
+                delivered++;
+            }
+            finally
+            {
+                state.ReleaseOutbound();
+            }
+        }
+        return delivered;
+    }
+
+    /// <summary>
+    /// Forwards a Messages v2 envelope to one device right now: local sockets first, then the instance
+    /// that owns the device's socket. Returns NotDelivered when the device is offline; the caller decides
+    /// whether the recipient's inbox keeps a copy.
+    /// </summary>
+    public async Task<BackplaneDeliveryOutcome> ForwardMessageToDeviceAsync(
+        string handle, string deviceId, MessageV2Delivery delivery, CancellationToken ct = default)
+    {
+        var normalized = Normalize(handle);
+        if (await DeliverMessageLocalAsync(normalized, deviceId, delivery) > 0)
+            return BackplaneDeliveryOutcome.Delivered;
+
+        var owner = await backplane.GetInstanceForDeviceAsync(normalized, deviceId, ct);
+        if (owner is null || string.Equals(owner, backplane.InstanceId, StringComparison.Ordinal))
+            return BackplaneDeliveryOutcome.NotDelivered;
+
+        var payload = JsonSerializer.Serialize(new MessageBackplanePayload(delivery, deviceId), Json);
+        var outcome = (await backplane.PublishToOwnerAsync(owner, normalized, payload, ct)).Outcome;
         if (outcome == BackplaneDeliveryOutcome.Delivered)
             metrics.BackplaneForwarded();
         return outcome;

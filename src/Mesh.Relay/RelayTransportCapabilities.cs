@@ -2,6 +2,12 @@ using Mesh.Shared;
 
 namespace Mesh.Relay;
 
+/// <summary>
+/// What this relay offers, served on /health. <see cref="OnlineOnly"/> and
+/// <see cref="DurablePayloadStorage"/> describe Protocol 9 replication: frames are forwarded live and
+/// never stored. <see cref="MessageInbox"/> is the one exception: an admin can switch on, per account,
+/// a short-lived inbox for encrypted Messages v2 envelopes.
+/// </summary>
 public sealed record RelayTransportCapabilities(
     int ProtocolVersion,
     bool OnlineOnly,
@@ -20,9 +26,12 @@ public sealed record RelayTransportCapabilities(
     bool ContentlessPush,
     int MaxTransportBytes,
     int MaxFanoutRecipients,
-    bool OnlineNotificationPreviews = true)
+    bool OnlineNotificationPreviews = true,
+    bool MessagesV2 = false,
+    bool MessageInbox = false,
+    bool AdminCenter = false)
 {
-    public static RelayTransportCapabilities Protocol9(bool metadataStore)
+    public static RelayTransportCapabilities Current(bool metadataStore)
         => new(
             MeshProtocol.Version,
             OnlineOnly: true,
@@ -31,7 +40,7 @@ public sealed record RelayTransportCapabilities(
             SendResults: true,
             EphemeralDelivery: true,
             PresenceResolution: true,
-            Fanout: true,
+            Fanout: false,
             Replication: true,
             OnlineDelivery: true,
             OnlineReplication: true,
@@ -40,5 +49,8 @@ public sealed record RelayTransportCapabilities(
             AgentHost: true,
             ContentlessPush: true,
             OnlineReplicationLimits.MaxTransportBytes,
-            FanoutProtocol.MaxRecipients);
+            FanoutProtocol.MaxRecipients,
+            MessagesV2: true,
+            MessageInbox: true,
+            AdminCenter: true);
 }

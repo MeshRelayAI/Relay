@@ -441,6 +441,31 @@ public sealed class InMemoryRelayStore : IRelayStore
             };
     }
 
+    public Task<bool> SetInboxEnabledAsync(string handle, bool enabled, CancellationToken ct = default)
+    {
+        if (!handles.TryGetValue(NormalizeHandle(handle), out var rec)) return Task.FromResult(false);
+        lock (rec) rec.InboxEnabled = enabled;
+        return Task.FromResult(true);
+    }
+
+    public Task<HandlePage> ListHandlesAsync(string? query, string? cursor, int max, CancellationToken ct = default)
+    {
+        var needle = query?.Trim().TrimStart('@') ?? "";
+        var after = cursor ?? "";
+        var matches = handles.Values
+            .Select(Clone)
+            .Where(rec => needle.Length == 0
+                || rec.Handle.Contains(needle, StringComparison.OrdinalIgnoreCase)
+                || rec.DisplayName?.Contains(needle, StringComparison.OrdinalIgnoreCase) == true)
+            .Where(rec => string.CompareOrdinal(rec.Handle, after) > 0)
+            .OrderBy(rec => rec.Handle, StringComparer.Ordinal)
+            .Take(Math.Max(1, max) + 1)
+            .ToList();
+        var more = matches.Count > Math.Max(1, max);
+        if (more) matches.RemoveAt(matches.Count - 1);
+        return Task.FromResult(new HandlePage(matches, more ? matches[^1].Handle : null));
+    }
+
     private static void Purge(ConcurrentDictionary<string, DateTimeOffset> map)
     {
         var now = DateTimeOffset.UtcNow;
@@ -474,6 +499,7 @@ public sealed class InMemoryRelayStore : IRelayStore
                 AgentFailoverDeviceId = r.AgentFailoverDeviceId,
                 AgentRoutingVersion = r.AgentRoutingVersion,
                 AgentPrimaryWasSelectedAutomatically = r.AgentPrimaryWasSelectedAutomatically,
+                InboxEnabled = r.InboxEnabled,
                 DevicePushTokens = r.DevicePushTokens.ToDictionary(
                     kv => kv.Key,
                     kv => new DevicePushToken

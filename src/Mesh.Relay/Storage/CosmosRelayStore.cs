@@ -9,15 +9,13 @@ using Microsoft.Azure.Cosmos;
 namespace Mesh.Relay.Storage;
 
 /// <summary>
-/// Azure Cosmos DB (serverless) backed implementation of <see cref="IRelayStore"/>.
+/// Azure Cosmos DB (serverless) backed implementation of <see cref="IRelayStore"/>, the Messages v2
+/// <see cref="IInboxStore"/> and the admin center's <see cref="IRelayAdminStore"/>.
 ///
-/// Protocol 9 is online-only: the relay is an opaque switchboard that never persists message,
-/// sync, attachment, or agent payloads. This store therefore persists identity and authorization
-/// METADATA exclusively, so relay state survives restarts and can be shared across scaled-out
-/// instances without ever holding custody of a ciphertext.
+/// The relay never persists sync, attachment or agent payloads. The only ciphertext it keeps is the
+/// Messages v2 inbox: opt-in per account, text sized, expiring, and deleted once collected.
 ///
-/// Exactly four containers are provisioned idempotently on first use, all in the allowed metadata
-/// categories (<see cref="RelayDurableCategories.Allowed"/>):
+/// Containers are provisioned idempotently on first use (<see cref="RelayDurableCategories.Allowed"/>):
 /// <list type="bullet">
 ///   <item>"handles" (partition key "/handle"): one document per registered handle, holding its
 ///   device and recovery public keys, auth generation, custody head, device directory metadata,
@@ -26,14 +24,17 @@ namespace Mesh.Relay.Storage;
 ///   <item>"invites" (partition key "/handle"): single-use link invites, expired automatically via
 ///   native per-item TTL (container DefaultTimeToLive = -1).</item>
 ///   <item>"services" (partition key "/serviceId"): published capabilities and reputation.</item>
+///   <item>"inbox" (partition key "/handle"): Messages v2 envelopes waiting for an offline recipient
+///   whose inbox an admin switched on, expired by native per-item TTL.</item>
+///   <item>"relay-admin" (partition key "/pk"): monthly usage counters and the admin audit log.</item>
 /// </list>
 ///
-/// There is intentionally NO offline mailbox, device-queue, agent-routing payload, or attachment/blob
-/// container: those are forbidden payload categories. <see cref="ProvisionedContainers"/> and
+/// There is intentionally NO device-queue, agent-routing payload, or attachment/blob container:
+/// those are forbidden payload categories. <see cref="ProvisionedContainers"/> and
 /// <see cref="ForbiddenContainerNames"/> plus the <see cref="EnsureInitAsync"/> invariant let tests
 /// prove no payload store exists or can be provisioned.
 /// </summary>
-public sealed class CosmosRelayStore : IRelayStore
+public sealed partial class CosmosRelayStore : IRelayStore
 {
     /// <summary>
     /// The exact set of Cosmos containers this store provisions. All are metadata containers in the
@@ -45,7 +46,9 @@ public sealed class CosmosRelayStore : IRelayStore
         "handles",
         "rate-policies",
         "invites",
-        "services"
+        "services",
+        InboxContainerName,
+        AdminContainerName
     };
 
     /// <summary>
@@ -54,7 +57,6 @@ public sealed class CosmosRelayStore : IRelayStore
     /// </summary>
     public static IReadOnlyList<string> ForbiddenContainerNames { get; } = new[]
     {
-        "in" + "box",
         "device-queues",
         "agent-" + "dispatches",
         "attachments",
@@ -70,6 +72,8 @@ public sealed class CosmosRelayStore : IRelayStore
     private Container ratePoliciesContainer = null!;
     private Container invitesContainer = null!;
     private Container servicesContainer = null!;
+    private Container inboxContainer = null!;
+    private Container adminContainer = null!;
     private volatile bool initialized;
 
     /// <summary>
@@ -131,6 +135,17 @@ public sealed class CosmosRelayStore : IRelayStore
             // on the same document so a vote/usage mutation is a single-partition read-modify-write.
             servicesContainer = await db
                 .CreateContainerIfNotExistsAsync(new ContainerProperties("services", "/serviceId"), cancellationToken: ct)
+                .ConfigureAwait(false);
+
+            // Messages v2 inbox: per-item ttl expires uncollected envelopes natively.
+            inboxContainer = await db
+                .CreateContainerIfNotExistsAsync(
+                    new ContainerProperties(InboxContainerName, "/handle") { DefaultTimeToLive = -1 },
+                    cancellationToken: ct)
+                .ConfigureAwait(false);
+
+            adminContainer = await db
+                .CreateContainerIfNotExistsAsync(new ContainerProperties(AdminContainerName, "/pk"), cancellationToken: ct)
                 .ConfigureAwait(false);
 
             initialized = true;
@@ -1173,6 +1188,7 @@ public sealed class CosmosRelayStore : IRelayStore
         AgentFailoverDeviceId = doc.AgentFailoverDeviceId,
         AgentRoutingVersion = doc.AgentRoutingVersion ?? "",
         AgentPrimaryWasSelectedAutomatically = doc.AgentPrimaryWasSelectedAutomatically,
+        InboxEnabled = doc.InboxEnabled,
         DevicePushTokens = doc.DevicePushTokens is null
             ? new Dictionary<string, DevicePushToken>()
             : new Dictionary<string, DevicePushToken>(doc.DevicePushTokens)
@@ -1257,6 +1273,9 @@ public sealed class CosmosRelayStore : IRelayStore
 
         [JsonPropertyName("devicePushTokens")]
         public Dictionary<string, DevicePushToken>? DevicePushTokens { get; set; }
+
+        [JsonPropertyName("inboxEnabled")]
+        public bool InboxEnabled { get; set; }
     }
 
     /// <summary>
