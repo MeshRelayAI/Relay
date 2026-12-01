@@ -58,6 +58,21 @@ public sealed class InMemoryMessagingStore(TimeProvider? clock = null) : IInboxS
         }
     }
 
+    public Task<(StoredInboxItem? Item, double RequestUnits)> PeekAsync(
+        string handle, string deviceId, string inboxRef, DateTimeOffset now, CancellationToken ct = default)
+    {
+        if (!inboxes.TryGetValue(handle, out var list))
+            return Task.FromResult<(StoredInboxItem?, double)>((null, EstimatedQueryRequestUnits));
+        lock (list)
+        {
+            Purge(list, now);
+            var item = list.FirstOrDefault(candidate =>
+                string.Equals(Mesh.Shared.MessagePushProtocol.InboxRef(candidate.FromHandle, candidate.Id), inboxRef, StringComparison.Ordinal)
+                && candidate.ToDevices.Contains(deviceId, StringComparer.Ordinal));
+            return Task.FromResult<(StoredInboxItem?, double)>((item, 1));
+        }
+    }
+
     public Task<InboxDeleteResult> DeleteAsync(
         string handle, string deviceId, IReadOnlyCollection<string> ids, CancellationToken ct = default)
     {

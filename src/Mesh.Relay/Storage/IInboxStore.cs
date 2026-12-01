@@ -50,6 +50,13 @@ public interface IInboxStore
     /// <summary>Unexpired items addressed to one device, oldest first.</summary>
     Task<InboxReadResult> ReadAsync(string handle, string deviceId, int max, DateTimeOffset now, CancellationToken ct = default);
 
+    /// <summary>
+    /// One unexpired item by its <see cref="Mesh.Shared.MessagePushProtocol.InboxRef"/>, only if it is addressed to
+    /// <paramref name="deviceId"/>. Reading does not collect or delete it.
+    /// </summary>
+    Task<(StoredInboxItem? Item, double RequestUnits)> PeekAsync(
+        string handle, string deviceId, string inboxRef, DateTimeOffset now, CancellationToken ct = default);
+
     /// <summary>Deletes items by id, but only those addressed to the calling device.</summary>
     Task<InboxDeleteResult> DeleteAsync(string handle, string deviceId, IReadOnlyCollection<string> ids, CancellationToken ct = default);
 

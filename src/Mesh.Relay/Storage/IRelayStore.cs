@@ -39,6 +39,17 @@ public sealed class StoredHandle
     public CustodyEntry? CustodyAuthority { get; set; }
 
     /// <summary>
+    /// The account's trust chain for contacts (<see cref="AccountTrust"/>). Empty until a device first appends to
+    /// it; until then the chain is the genesis <see cref="CustodyAuthority"/>.
+    /// </summary>
+    public IReadOnlyList<CustodyEntry> TrustChain { get; set; } = Array.Empty<CustodyEntry>();
+
+    /// <summary>The trust chain contacts read: <see cref="TrustChain"/>, or the genesis authority before any append.</summary>
+    public IReadOnlyList<CustodyEntry> CurrentTrustChain()
+        => TrustChain.Count > 0 ? TrustChain
+            : CustodyAuthority is { Generation: 0, Action: CustodyAction.Genesis } genesis ? [genesis] : Array.Empty<CustodyEntry>();
+
+    /// <summary>
     /// The handle's recovery public key, captured at registration. Used to authorize a brand-new
     /// device via <c>POST /handles/{handle}/recover</c> when no existing device can issue a link
     /// invite. Null when the handle was registered without recovery support. First writer wins:
@@ -94,6 +105,9 @@ public sealed class DevicePushToken
     public string Platform { get; set; } = "";
     public string Token { get; set; } = "";
     public bool AlertsEnabled { get; set; } = true;
+
+    /// <summary>An iPhone whose notification extension decrypts visible Messages v2 pushes.</summary>
+    public bool VisibleMessages { get; set; }
     public DateTimeOffset? BackgroundPushWindowStartedAt { get; set; }
     public int BackgroundPushCount { get; set; }
     public DateTimeOffset? LastBackgroundPushAt { get; set; }
@@ -208,10 +222,20 @@ public interface IRelayStore
         string expectedVersion,
         CancellationToken ct = default);
 
+    /// <summary>
+    /// Replaces an account's trust chain with what <paramref name="update"/> returns for the current record,
+    /// atomically with other writers. The update returns the new chain, or an error to keep the old one.
+    /// Null when the handle does not exist.
+    /// </summary>
+    Task<(IReadOnlyList<CustodyEntry>? Chain, string? Error)?> UpdateTrustChainAsync(
+        string handle,
+        Func<StoredHandle, (IReadOnlyList<CustodyEntry>? Chain, string? Error)> update,
+        CancellationToken ct = default);
+
     /// <summary>Registers or refreshes a device's push token (APNs/FCM) under a handle. No-op if the handle is missing.</summary>
     Task SetDevicePushTokenAsync(
         string handle, string deviceId, string platform, string token, bool alertsEnabled,
-        CancellationToken ct = default);
+        bool visibleMessages = false, CancellationToken ct = default);
 
     /// <summary>Atomically reserves one rate-limited, mode-specific synchronization wake for a device.</summary>
     Task<bool> TryAcquireBackgroundPushAsync(

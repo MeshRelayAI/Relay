@@ -178,6 +178,20 @@ var modelHttp = new HttpClient { Timeout = TimeSpan.FromMinutes(2) };
 app.UseRateLimiter();
 app.MapNotificationPreviews();
 
+// An iPhone's notification extension reads a message too large for its push. Signed by the device; read only.
+app.MapPost(MessagePushProtocol.PeekRoute, async (
+    InboxPeekRequest request, HttpContext context, RelayMessaging messaging, IMessageRateLimiter limiter, TimeProvider clock) =>
+{
+    context.Response.Headers.CacheControl = "no-store";
+    if (!MessagePushProtocol.IsValidPeek(request, clock.GetUtcNow()))
+        return Results.BadRequest(new { error = "invalid_peek" });
+    var (decision, policy) = await limiter.TryAcquireAsync(
+        MessagesV2Protocol.NormalizeHandle(request.Handle), MessageRateBucket.Direct, context.RequestAborted);
+    if (!policy.Enabled || !decision.Allowed) return Results.StatusCode(StatusCodes.Status429TooManyRequests);
+    var delivery = await messaging.PeekAsync(request, context.RequestAborted);
+    return delivery is null ? Results.NoContent() : Results.Ok(delivery);
+});
+
 // When another instance forwards an in-flight frame to this one, deliver it to the local sockets.
 var router = app.Services.GetRequiredService<MeshRouter>();
 var registry = app.Services.GetRequiredService<ConnectionRegistry>();
@@ -700,6 +714,24 @@ app.MapGet("/handles/{handle}", async (string handle) =>
         rec.AuthGeneration, rec.CustodyHead, rec.CustodyAuthority));
 });
 
+// Account trust chain (AccountTrust): public, like the device keys it vouches for.
+app.MapGet("/handles/{handle}/custody", async (string handle) =>
+{
+    var rec = await store.GetHandleAsync(Normalize(handle));
+    return rec is null ? Results.NotFound()
+        : Results.Ok(new AccountChainResponse(rec.Handle, rec.CurrentTrustChain(), rec.TrustChain.Count > 0));
+});
+
+// Appends one signed entry. Its signature is the authorization; AccountChainRules adds the relay's checks.
+app.MapPost("/handles/{handle}/custody", async (string handle, AccountChainAppendRequest request) =>
+{
+    var key = Normalize(handle);
+    var result = await store.UpdateTrustChainAsync(key, account => AccountChainRules.Apply(account, request));
+    if (result is null) return Results.NotFound();
+    var (chain, error) = result.Value;
+    return chain is null ? Results.BadRequest(new { error }) : Results.Ok(new AccountChainResponse(key, chain));
+});
+
 // Per-device directory: metadata is durable, while online state comes from cross-replica presence.
 // Device names, platforms and online state are private to the account: the request must be signed
 // by one of its own devices (OwnerRequestProtocol).
@@ -867,7 +899,8 @@ app.MapPost("/handles/{handle}/push", async (string handle, SetDevicePushTokenRe
         return Results.Json(new { error = "invalid signature" }, statusCode: StatusCodes.Status401Unauthorized);
 
     await store.SetDevicePushTokenAsync(
-        key, deviceId, platform, req.Token, req.AlertsEnabled);
+        key, deviceId, platform, req.Token, req.AlertsEnabled,
+        req.VisibleMessages && string.Equals(platform, DevicePlatforms.IOS, StringComparison.Ordinal));
     return Results.Ok(new { registered = deviceId });
 });
 

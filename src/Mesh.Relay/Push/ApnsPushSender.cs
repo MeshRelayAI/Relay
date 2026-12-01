@@ -7,7 +7,7 @@ using Mesh.Shared;
 
 namespace Mesh.Relay.Push;
 
-/// <summary>Sends contentless, silent background APNs wakes over HTTP/2.</summary>
+/// <summary>Sends silent background APNs wakes and visible message alerts over HTTP/2.</summary>
 public sealed class ApnsPushSender : IPushSender, IDisposable
 {
     private static readonly HashSet<string> InvalidTokenReasons = new(StringComparer.Ordinal)
@@ -94,6 +94,72 @@ public sealed class ApnsPushSender : IPushSender, IDisposable
             .ToUnixTimeSeconds()
             .ToString(CultureInfo.InvariantCulture));
 
+        return await SendAsync(req, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// A visible alert the Mesh Notifications extension rewrites with the decrypted sender and text
+    /// (mutable-content). The body is only iOS's fallback; no sound, so an alert the extension cannot open stays quiet.
+    /// content-available also lets a running app collect the message.
+    /// </summary>
+    public async Task<PushSendResult> SendMessageAsync(string token, MessagePush push, CancellationToken ct = default)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"/3/device/{token}")
+        {
+            Version = HttpVersion.Version20,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            Content = new StringContent(SerializeMessagePayload(push), Encoding.UTF8, "application/json"),
+        };
+        req.Headers.TryAddWithoutValidation("authorization", "bearer " + GetJwt());
+        req.Headers.TryAddWithoutValidation("apns-topic", bundleId);
+        req.Headers.TryAddWithoutValidation("apns-push-type", "alert");
+        req.Headers.TryAddWithoutValidation("apns-priority", "10");
+        req.Headers.TryAddWithoutValidation("apns-collapse-id", push.WakeId);
+        req.Headers.TryAddWithoutValidation("apns-expiration", DateTimeOffset.UtcNow
+            .Add(MessagePushTimeToLive)
+            .ToUnixTimeSeconds()
+            .ToString(CultureInfo.InvariantCulture));
+        return await SendAsync(req, ct).ConfigureAwait(false);
+    }
+
+    internal static readonly TimeSpan MessagePushTimeToLive = TimeSpan.FromHours(24);
+    private static readonly JsonSerializerOptions CompactJson = new()
+    {
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
+    internal static string SerializeMessagePayload(MessagePush push)
+    {
+        var mesh = new Dictionary<string, object?>
+        {
+            ["type"] = MessagePushProtocol.Type,
+            ["v"] = MeshProtocol.Version,
+            ["id"] = push.MessageId,
+            ["wake_id"] = push.WakeId
+        };
+        if (push.InboxRef is not null) mesh["ref"] = push.InboxRef;
+        var payload = new Dictionary<string, object?>
+        {
+            ["aps"] = new Dictionary<string, object?>
+            {
+                ["alert"] = new Dictionary<string, object?> { ["body"] = MessagePushProtocol.FallbackBody },
+                ["mutable-content"] = 1,
+                ["content-available"] = 1
+            },
+            ["mesh"] = mesh
+        };
+        if (push.Ciphertext is not null)
+        {
+            mesh["ct"] = push.Ciphertext;
+            var withCiphertext = JsonSerializer.Serialize(payload, CompactJson);
+            if (Encoding.UTF8.GetByteCount(withCiphertext) <= MessagePushProtocol.MaxApnsPayloadBytes) return withCiphertext;
+            mesh.Remove("ct");
+        }
+        return JsonSerializer.Serialize(payload, CompactJson);
+    }
+
+    private async Task<PushSendResult> SendAsync(HttpRequestMessage req, CancellationToken ct)
+    {
         using var resp = await http.SendAsync(req, ct).ConfigureAwait(false);
         if (resp.IsSuccessStatusCode) return PushSendResult.Sent();
 

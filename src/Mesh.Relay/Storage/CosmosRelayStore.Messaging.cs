@@ -127,6 +127,28 @@ public sealed partial class CosmosRelayStore : IInboxStore, IRelayAdminStore
         return new InboxReadResult(items, docs.Count > take, charge);
     }
 
+    public async Task<(StoredInboxItem? Item, double RequestUnits)> PeekAsync(
+        string handle, string deviceId, string inboxRef, DateTimeOffset now, CancellationToken ct = default)
+    {
+        await EnsureInitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var read = await inboxContainer.ReadItemAsync<InboxDoc>(inboxRef, new PartitionKey(handle), cancellationToken: ct)
+                .ConfigureAwait(false);
+            var doc = read.Resource;
+            var item = doc.ExpiresAtMs > now.ToUnixTimeMilliseconds() && doc.ToDevices.Contains(deviceId, StringComparer.Ordinal)
+                ? new StoredInboxItem(doc.EnvelopeId, doc.Handle, doc.FromHandle, doc.FromDevice, doc.ToDevices, doc.Class,
+                    doc.Ciphertext, DateTimeOffset.FromUnixTimeMilliseconds(doc.AcceptedAtMs),
+                    DateTimeOffset.FromUnixTimeMilliseconds(doc.ExpiresAtMs), doc.Bytes)
+                : null;
+            return (item, read.RequestCharge);
+        }
+        catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            return (null, ex.RequestCharge);
+        }
+    }
+
     public async Task<InboxDeleteResult> DeleteAsync(
         string handle, string deviceId, IReadOnlyCollection<string> ids, CancellationToken ct = default)
     {
@@ -278,8 +300,7 @@ public sealed partial class CosmosRelayStore : IInboxStore, IRelayAdminStore
     }
 
     /// <summary>Per-sender item key, so one sender cannot pre-empt another sender's envelope id.</summary>
-    private static string ItemKey(string fromHandle, string envelopeId)
-        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(fromHandle + "|" + envelopeId)))[..40].ToLowerInvariant();
+    private static string ItemKey(string fromHandle, string envelopeId) => Mesh.Shared.MessagePushProtocol.InboxRef(fromHandle, envelopeId);
 
     private sealed class InboxCounts
     {

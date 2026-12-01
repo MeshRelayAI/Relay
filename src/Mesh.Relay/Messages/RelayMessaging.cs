@@ -74,15 +74,18 @@ public sealed class RelayMessaging(
         var now = clock.GetUtcNow();
         var delivery = new MessageV2Delivery(
             envelope.Id, fromHandle, fromDevice, toHandle, envelope.Class, envelope.Ciphertext, now);
-        var delivered = 0;
+        var offline = new List<string>(devices.Length);
         foreach (var device in devices)
         {
             var outcome = await router.ForwardMessageToDeviceAsync(toHandle, device, delivery, ct).ConfigureAwait(false);
-            if (outcome == BackplaneDeliveryOutcome.Delivered) delivered++;
+            if (outcome != BackplaneDeliveryOutcome.Delivered) offline.Add(device);
         }
+        var delivered = devices.Length - offline.Count;
         if (delivered > 0)
         {
             metrics.OnlineDelivered(delivered);
+            // Another device took it; an offline iPhone still shows it, decrypted by its extension.
+            await PushMessageAsync(fromHandle, target, envelope, offline, inboxRef: null, ct).ConfigureAwait(false);
             return new MessageV2SendResult(true, MessageV2SendCodes.Delivered, delivered);
         }
 
@@ -98,8 +101,12 @@ public sealed class RelayMessaging(
             {
                 case InboxPutOutcome.Stored:
                 case InboxPutOutcome.Duplicate:
-                    await WakeAsync(fromHandle, toHandle, envelope, devices, ct).ConfigureAwait(false);
+                {
+                    var pushed = await PushMessageAsync(fromHandle, target, envelope, devices,
+                        MessagePushProtocol.InboxRef(fromHandle, envelope.Id), ct).ConfigureAwait(false);
+                    await WakeAsync(fromHandle, toHandle, envelope, devices.Except(pushed).ToArray(), ct).ConfigureAwait(false);
                     return new MessageV2SendResult(true, MessageV2SendCodes.Stored);
+                }
                 default:
                     logger.LogInformation("inbox full for {Handle} ({Outcome})", toHandle, put.Outcome);
                     return MessageV2SendResult.Reject(MessageV2SendCodes.InboxFull, 60_000);
@@ -107,8 +114,58 @@ public sealed class RelayMessaging(
         }
 
         metrics.OfflineNack(devices.Length);
-        await WakeAsync(fromHandle, toHandle, envelope, devices, ct).ConfigureAwait(false);
+        var notified = await PushMessageAsync(fromHandle, target, envelope, devices, inboxRef: null, ct).ConfigureAwait(false);
+        await WakeAsync(fromHandle, toHandle, envelope, devices.Except(notified).ToArray(), ct).ConfigureAwait(false);
         return MessageV2SendResult.Reject(MessageV2SendCodes.NotOnline);
+    }
+
+    /// <summary>
+    /// One inbox item for the signing device, so its notification extension can show a message too large to
+    /// travel in the push. Reading does not collect it. Null when there is nothing for this device.
+    /// </summary>
+    public async Task<MessageV2Delivery?> PeekAsync(InboxPeekRequest request, CancellationToken ct)
+    {
+        var account = await store.GetHandleAsync(MessagesV2Protocol.NormalizeHandle(request.Handle), ct).ConfigureAwait(false);
+        if (account is null || !account.DevicePublicKeys.Contains(request.PublicKey, StringComparer.Ordinal)) return null;
+        var deviceId = DeviceProtocol.DeviceId(request.PublicKey);
+        var (item, units) = await inbox.PeekAsync(account.Handle, deviceId, request.Ref, clock.GetUtcNow(), ct).ConfigureAwait(false);
+        usage.Record(account.Handle, new RelayUsage(0, item is null ? 0 : 1, 0, 0, units));
+        return item is null
+            ? null
+            : new MessageV2Delivery(item.Id, item.FromHandle, item.FromDevice, item.Handle, item.Class,
+                MessageCrypto.ForRecipient(item.Ciphertext, deviceId) ?? item.Ciphertext, item.AcceptedAt, FromInbox: true);
+    }
+
+    // Visible alerts for offline iPhones whose notification extension decrypts messages. Returns the devices
+    // that take visible pushes, so they get no silent wake as well.
+    private async Task<IReadOnlyCollection<string>> PushMessageAsync(
+        string fromHandle, StoredHandle target, MessageV2Envelope envelope, IReadOnlyList<string> devices,
+        string? inboxRef, CancellationToken ct)
+    {
+        if (!push.Enabled || !MessageV2Classes.IsNotificationWorthy(envelope.Class) || devices.Count == 0)
+            return Array.Empty<string>();
+        var handled = new List<string>();
+        foreach (var device in devices)
+        {
+            if (!target.DevicePushTokens.TryGetValue(device, out var token) || !token.VisibleMessages
+                || !string.Equals(token.Platform, DevicePlatforms.IOS, StringComparison.OrdinalIgnoreCase))
+                continue;
+            handled.Add(device);
+            try
+            {
+                var message = new MessagePush(
+                    MessagePushProtocol.WakeId(target.Handle, device, fromHandle, envelope.Id), envelope.Id,
+                    MessageCrypto.ForRecipient(envelope.Ciphertext, device), inboxRef);
+                if (await push.RequestMessagePushAsync(target.Handle, device, token, message, ct).ConfigureAwait(false)
+                    == PushDispatchOutcome.Sent)
+                    metrics.PushWake();
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogWarning(ex, "v2 message push failed for {Handle}", target.Handle);
+            }
+        }
+        return handled;
     }
 
     /// <summary>Items waiting for this device, oldest first. Collecting does not delete; <see cref="AckAsync"/> does.</summary>
@@ -140,7 +197,7 @@ public sealed class RelayMessaging(
     private async Task WakeAsync(
         string fromHandle, string toHandle, MessageV2Envelope envelope, IReadOnlyList<string> devices, CancellationToken ct)
     {
-        if (!push.Enabled || envelope.Class == MessageV2Classes.Receipt) return;
+        if (!push.Enabled || envelope.Class == MessageV2Classes.Receipt || devices.Count == 0) return;
         var wakeId = "v2-" + Convert.ToHexString(SHA256.HashData(
             Encoding.UTF8.GetBytes(fromHandle + "|" + envelope.Id)))[..32].ToLowerInvariant();
         foreach (var device in devices)

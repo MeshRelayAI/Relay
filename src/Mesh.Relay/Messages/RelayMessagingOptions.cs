@@ -35,7 +35,7 @@ public sealed record RelayMessagingOptions(
 
     public static RelayMessagingOptions Default { get; } = new(
         TimeSpan.FromHours(72),
-        64 * 1024,
+        MessagesV2Protocol.MaxCiphertextBytes,
         500,
         8L * 1024 * 1024,
         100,

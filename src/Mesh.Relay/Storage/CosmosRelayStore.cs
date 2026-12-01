@@ -586,9 +586,26 @@ public sealed partial class CosmosRelayStore : IRelayStore
     }
 
     /// <inheritdoc />
+    public async Task<(IReadOnlyList<CustodyEntry>? Chain, string? Error)?> UpdateTrustChainAsync(
+        string handle,
+        Func<StoredHandle, (IReadOnlyList<CustodyEntry>? Chain, string? Error)> update,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(update);
+        (IReadOnlyList<CustodyEntry>? Chain, string? Error)? result = null;
+        // Optimistic concurrency: a concurrent append makes this re-read and decide again.
+        await MutateHandleAsync(NormalizeHandle(handle), doc =>
+        {
+            var decided = update(ToStored(doc));
+            result = decided;
+            if (decided.Chain is not null) doc.TrustChain = decided.Chain.ToList();
+        }, ct).ConfigureAwait(false);
+        return result;
+    }
+
     public async Task SetDevicePushTokenAsync(
         string handle, string deviceId, string platform, string token, bool alertsEnabled,
-        CancellationToken ct = default)
+        bool visibleMessages = false, CancellationToken ct = default)
         => await MutateHandleAsync(handle, doc =>
         {
             doc.DevicePushTokens ??= new Dictionary<string, DevicePushToken>();
@@ -599,6 +616,7 @@ public sealed partial class CosmosRelayStore : IRelayStore
                 Platform = platform,
                 Token = token,
                 AlertsEnabled = alertsEnabled,
+                VisibleMessages = visibleMessages,
                 BackgroundPushWindowStartedAt = preserveWakeState ? previous!.BackgroundPushWindowStartedAt : null,
                 BackgroundPushCount = preserveWakeState ? previous!.BackgroundPushCount : 0,
                 LastBackgroundPushAt = preserveWakeState ? previous!.LastBackgroundPushAt : null,
@@ -1169,6 +1187,7 @@ public sealed partial class CosmosRelayStore : IRelayStore
         AuthGeneration = doc.AuthGeneration,
         CustodyHead = doc.CustodyHead ?? "",
         CustodyAuthority = doc.CustodyAuthority,
+        TrustChain = doc.TrustChain is null ? Array.Empty<CustodyEntry>() : doc.TrustChain.ToArray(),
         DevicePublicKeys = doc.DevicePublicKeys is null ? new List<string>() : new List<string>(doc.DevicePublicKeys),
         RecoveryPublicKey = doc.RecoveryPublicKey,
         DeviceNames = doc.DeviceNames is null ? new Dictionary<string, string>() : new Dictionary<string, string>(doc.DeviceNames),
@@ -1233,6 +1252,10 @@ public sealed partial class CosmosRelayStore : IRelayStore
 
         [JsonPropertyName("custodyAuthority")]
         public CustodyEntry? CustodyAuthority { get; set; }
+
+        [JsonPropertyName("trustChain")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<CustodyEntry>? TrustChain { get; set; }
 
         [JsonPropertyName("deleting")]
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]

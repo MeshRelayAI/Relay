@@ -23,7 +23,17 @@ public interface IPushSender
         PushWakeMode mode,
         string wakeId,
         CancellationToken ct = default);
+
+    /// <summary>A visible message alert. Only APNs sends one; other platforms keep contentless wakes.</summary>
+    Task<PushSendResult> SendMessageAsync(string token, MessagePush push, CancellationToken ct = default)
+        => Task.FromResult(PushSendResult.Rejected(0, "unsupported"));
 }
+
+/// <summary>
+/// A visible alert for one iPhone: the message id, its ciphertext with only that phone's key slot (dropped when
+/// the alert would be too large), and the inbox reference when a copy waits there.
+/// </summary>
+public sealed record MessagePush(string WakeId, string MessageId, string? Ciphertext, string? InboxRef);
 
 public enum PushDispatchOutcome { Sent, Coalesced, Throttled, NoTarget, Failed }
 
@@ -39,7 +49,11 @@ public sealed class PushDispatcher(
     private static readonly TimeSpan WakeWindow = TimeSpan.FromHours(1);
     internal const int MaxVisibleWakesPerWindow = 60;
     internal const int MaxSilentWakesPerWindow = 12;
+    internal static readonly TimeSpan MessagePushMinimumInterval = TimeSpan.FromSeconds(1);
+    internal const int MaxMessagePushesPerWindow = 120;
+    internal static readonly TimeSpan MessagePushDeduplicationInterval = TimeSpan.FromMinutes(10);
     private readonly ConcurrentDictionary<string, DateTimeOffset> recentWakeIds = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> recentMessagePushes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IPushSender> byPlatform =
         senders.ToDictionary(sender => sender.Platform, StringComparer.OrdinalIgnoreCase);
 
@@ -162,6 +176,55 @@ public sealed class PushDispatcher(
             result.StatusCode,
             result.Reason ?? "unknown");
         return PushDispatchOutcome.Failed;
+    }
+
+    /// <summary>
+    /// Sends one iPhone a visible alert for a message its notification extension decrypts. A resent message is
+    /// coalesced for 10 minutes; bursts are limited per device on the visible lane.
+    /// </summary>
+    public async Task<PushDispatchOutcome> RequestMessagePushAsync(
+        string toHandle, string deviceId, DevicePushToken token, MessagePush push, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(token);
+        ArgumentNullException.ThrowIfNull(push);
+        if (string.IsNullOrWhiteSpace(token.Token) || !byPlatform.TryGetValue(token.Platform, out var sender))
+            return PushDispatchOutcome.NoTarget;
+        var handle = Normalize(toHandle);
+        var now = DateTimeOffset.UtcNow;
+        foreach (var item in recentMessagePushes)
+            if (now - item.Value >= MessagePushDeduplicationInterval)
+                recentMessagePushes.TryRemove(item.Key, out _);
+        var dedupKey = $"{handle}:{deviceId}:{push.WakeId}";
+        if (!recentMessagePushes.TryAdd(dedupKey, now)) return PushDispatchOutcome.Coalesced;
+
+        var acquired = await store.TryAcquireBackgroundPushAsync(
+            handle, deviceId, PushWakeMode.AlertAndSync, now, MessagePushMinimumInterval, WakeWindow,
+            MaxMessagePushesPerWindow, ct).ConfigureAwait(false);
+        if (!acquired)
+        {
+            recentMessagePushes.TryRemove(dedupKey, out _);
+            logger.LogDebug("message push throttled for {Handle} device {DeviceId}", handle, deviceId);
+            return PushDispatchOutcome.Throttled;
+        }
+
+        var result = await sender.SendMessageAsync(token.Token, push, ct).ConfigureAwait(false);
+        switch (result.Status)
+        {
+            case PushSendStatus.Sent:
+                logger.LogInformation("message push sent to {Handle}", handle);
+                return PushDispatchOutcome.Sent;
+            case PushSendStatus.InvalidToken:
+                recentMessagePushes.TryRemove(dedupKey, out _);
+                await store.RemoveDevicePushTokenAsync(handle, deviceId, ct).ConfigureAwait(false);
+                logger.LogWarning("removed invalid push token for {Handle} device {DeviceId}: {Reason}",
+                    handle, deviceId, result.Reason ?? result.StatusCode.ToString());
+                return PushDispatchOutcome.NoTarget;
+            default:
+                recentMessagePushes.TryRemove(dedupKey, out _);
+                logger.LogWarning("message push rejected for {Handle} (status {Status}): {Reason}",
+                    handle, result.StatusCode, result.Reason ?? "unknown");
+                return PushDispatchOutcome.Failed;
+        }
     }
 
     private void PruneWakeIds(DateTimeOffset now)

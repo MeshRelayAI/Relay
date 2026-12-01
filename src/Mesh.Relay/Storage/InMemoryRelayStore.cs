@@ -229,9 +229,25 @@ public sealed class InMemoryRelayStore : IRelayStore
         }
     }
 
+    public Task<(IReadOnlyList<CustodyEntry>? Chain, string? Error)?> UpdateTrustChainAsync(
+        string handle,
+        Func<StoredHandle, (IReadOnlyList<CustodyEntry>? Chain, string? Error)> update,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(update);
+        if (!handles.TryGetValue(NormalizeHandle(handle), out var rec))
+            return Task.FromResult<(IReadOnlyList<CustodyEntry>?, string?)?>(null);
+        lock (rec)
+        {
+            var result = update(Clone(rec));
+            if (result.Chain is not null) rec.TrustChain = result.Chain.ToArray();
+            return Task.FromResult<(IReadOnlyList<CustodyEntry>?, string?)?>(result);
+        }
+    }
+
     public Task SetDevicePushTokenAsync(
         string handle, string deviceId, string platform, string token, bool alertsEnabled,
-        CancellationToken ct = default)
+        bool visibleMessages = false, CancellationToken ct = default)
     {
         if (handles.TryGetValue(NormalizeHandle(handle), out var rec))
             lock (rec)
@@ -243,6 +259,7 @@ public sealed class InMemoryRelayStore : IRelayStore
                     Platform = platform,
                     Token = token,
                     AlertsEnabled = alertsEnabled,
+                    VisibleMessages = visibleMessages,
                     BackgroundPushWindowStartedAt = preserveWakeState ? previous!.BackgroundPushWindowStartedAt : null,
                     BackgroundPushCount = preserveWakeState ? previous!.BackgroundPushCount : 0,
                     LastBackgroundPushAt = preserveWakeState ? previous!.LastBackgroundPushAt : null,
@@ -487,6 +504,7 @@ public sealed class InMemoryRelayStore : IRelayStore
                 AuthGeneration = r.AuthGeneration,
                 CustodyHead = r.CustodyHead,
                 CustodyAuthority = r.CustodyAuthority,
+                TrustChain = r.TrustChain.ToArray(),
                 DevicePublicKeys = r.DevicePublicKeys.ToList(),
                 RecoveryPublicKey = r.RecoveryPublicKey,
                 DeviceNames = new Dictionary<string, string>(r.DeviceNames),
@@ -507,6 +525,7 @@ public sealed class InMemoryRelayStore : IRelayStore
                         Platform = kv.Value.Platform,
                         Token = kv.Value.Token,
                         AlertsEnabled = kv.Value.AlertsEnabled,
+                        VisibleMessages = kv.Value.VisibleMessages,
                         BackgroundPushWindowStartedAt = kv.Value.BackgroundPushWindowStartedAt,
                         BackgroundPushCount = kv.Value.BackgroundPushCount,
                         LastBackgroundPushAt = kv.Value.LastBackgroundPushAt,
