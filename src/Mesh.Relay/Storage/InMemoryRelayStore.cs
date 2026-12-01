@@ -465,23 +465,12 @@ public sealed class InMemoryRelayStore : IRelayStore
         return Task.FromResult(true);
     }
 
-    public Task<HandlePage> ListHandlesAsync(string? query, string? cursor, int max, CancellationToken ct = default)
-    {
-        var needle = query?.Trim().TrimStart('@') ?? "";
-        var after = cursor ?? "";
-        var matches = handles.Values
+    public Task<IReadOnlyList<StoredHandleSummary>> ListHandleSummariesAsync(CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<StoredHandleSummary>>(handles.Values
             .Select(Clone)
-            .Where(rec => needle.Length == 0
-                || rec.Handle.Contains(needle, StringComparison.OrdinalIgnoreCase)
-                || rec.DisplayName?.Contains(needle, StringComparison.OrdinalIgnoreCase) == true)
-            .Where(rec => string.CompareOrdinal(rec.Handle, after) > 0)
-            .OrderBy(rec => rec.Handle, StringComparer.Ordinal)
-            .Take(Math.Max(1, max) + 1)
-            .ToList();
-        var more = matches.Count > Math.Max(1, max);
-        if (more) matches.RemoveAt(matches.Count - 1);
-        return Task.FromResult(new HandlePage(matches, more ? matches[^1].Handle : null));
-    }
+            .Select(rec => new StoredHandleSummary(
+                rec.Handle, rec.DisplayName, rec.RegisteredAt, rec.DevicePublicKeys.Count, rec.InboxEnabled))
+            .ToArray());
 
     private static void Purge(ConcurrentDictionary<string, DateTimeOffset> map)
     {

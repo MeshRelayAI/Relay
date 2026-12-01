@@ -47,6 +47,7 @@ public sealed class MeshHub(
     TimeProvider clock,
     RelayMessaging messaging,
     RelayAdminCenter adminCenter,
+    RelayLastOnline lastOnline,
 #if MESH_TEST_RELAY_FAULTS
     LiveFaultStore liveFaults,
     LiveFaultHandshakeObserver handshakeObserver,
@@ -170,6 +171,7 @@ public sealed class MeshHub(
         }
 
         registry.MarkAuthenticated(Context.ConnectionId, publicKey);
+        lastOnline.Seen(state.Handle);
         var now = clock.GetUtcNow();
         await backplane.SetPresenceAsync(state.Handle);
         await backplane.SetDevicePresenceAsync(state.Handle, state.DeviceId);
@@ -503,40 +505,17 @@ public sealed class MeshHub(
         return await messaging.AckAsync(connection.Handle, connection.DeviceId, ids, Context.ConnectionAborted);
     }
 
-    // ---- Relay admin center -----------------------------------------------------------------------
+    // ---- Own inbox ---------------------------------------------------------------------------------
 
-    /// <summary>Whether the caller is a relay admin, its recovery fingerprint and its own inbox state.</summary>
-    public async Task<RelayAdminStatus> AdminStatus()
+    /// <summary>
+    /// Your own inbox switch, for the Inbox row in Mesh Settings. Admin calls are not on this hub:
+    /// Mesh Admin uses the Relay's admin endpoint.
+    /// </summary>
+    public async Task<MessageV2InboxStatus> InboxStatus()
     {
         var (_, registration, _) = await GetAuthorizedConnectionAsync();
         if (registration is null) throw new HubException("Not signed in.");
-        return adminCenter.Status(registration);
-    }
-
-    public async Task<RelayAdminAccountPage> AdminListAccounts(string? query, string? cursor, int max)
-    {
-        await RequireAdminAsync();
-        return await adminCenter.ListAsync(query, cursor, max, Context.ConnectionAborted);
-    }
-
-    public async Task<RelayAdminSetInboxResult> AdminSetInbox(string handle, bool enabled)
-    {
-        var (connection, registration) = await RequireAdminAsync();
-        return await adminCenter.SetInboxAsync(registration, connection.DeviceId!, handle, enabled, Context.ConnectionAborted);
-    }
-
-    public async Task<IReadOnlyList<RelayAdminAuditEntry>> AdminAudit(int max)
-    {
-        await RequireAdminAsync();
-        return await adminCenter.AuditAsync(max, Context.ConnectionAborted);
-    }
-
-    private async Task<(ConnectionRegistry.ConnState Connection, StoredHandle Registration)> RequireAdminAsync()
-    {
-        var (connection, registration, _) = await GetAuthorizedConnectionAsync();
-        if (connection is null || registration is null || !adminCenter.IsAdmin(registration))
-            throw new HubException("Not a relay admin.");
-        return (connection, registration);
+        return adminCenter.InboxStatus(registration);
     }
 
 #if MESH_TEST_RELAY_FAULTS
@@ -750,6 +729,8 @@ public sealed class MeshHub(
                 exception?.Message ?? "none");
         }
 
+        if (connection is { Authenticated: true, Handle: not null })
+            lastOnline.Seen(connection.Handle);
         if (connection is { Authenticated: true, Handle: not null, DeviceId: not null }
             && registry.ConnectionsForDevice(connection.Handle, connection.DeviceId).Count == 0)
             await backplane.ClearDevicePresenceAsync(connection.Handle, connection.DeviceId);

@@ -1,17 +1,25 @@
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Serialization;
+using Mesh.Shared;
 using Microsoft.Azure.Cosmos;
 
 namespace Mesh.Relay.Storage;
 
-/// <summary>Messages v2 inbox, admin usage counters and the audit log on Cosmos DB.</summary>
+/// <summary>
+/// Messages v2 inbox, and in "relay-admin": monthly usage with online months, last-online times, the
+/// audit log and the admin list (partition "admins", one item per Mesh Admin key fingerprint).
+/// </summary>
 public sealed partial class CosmosRelayStore : IInboxStore, IRelayAdminStore
 {
     public const string InboxContainerName = "inbox";
     public const string AdminContainerName = "relay-admin";
+    public const string AdminsPartition = "admins";
     private const string AuditPartition = "audit";
+    private const string LastOnlinePartition = "lastonline";
+    private const string UsagePartitionPrefix = "usage.";
 
     public async Task<bool> SetInboxEnabledAsync(string handle, bool enabled, CancellationToken ct = default)
     {
@@ -21,24 +29,19 @@ public sealed partial class CosmosRelayStore : IInboxStore, IRelayAdminStore
         return true;
     }
 
-    public async Task<HandlePage> ListHandlesAsync(string? query, string? cursor, int max, CancellationToken ct = default)
+    public async Task<IReadOnlyList<StoredHandleSummary>> ListHandleSummariesAsync(CancellationToken ct = default)
     {
         await EnsureInitAsync(ct).ConfigureAwait(false);
-        var needle = query?.Trim().TrimStart('@').ToLowerInvariant() ?? "";
-        var take = Math.Clamp(max, 1, 100);
-        var sql = "SELECT * FROM c WHERE (NOT IS_DEFINED(c.deleting) OR c.deleting = false) AND c.handle > @after"
-                  + (needle.Length > 0 ? " AND (CONTAINS(c.handle, @q, true) OR CONTAINS(c.displayName, @q, true))" : "")
-                  + " ORDER BY c.handle OFFSET 0 LIMIT @take";
-        var definition = new QueryDefinition(sql)
-            .WithParameter("@after", cursor ?? "")
-            .WithParameter("@take", take + 1);
-        if (needle.Length > 0) definition = definition.WithParameter("@q", needle);
-        var docs = new List<HandleDoc>();
-        using var iterator = handlesContainer.GetItemQueryIterator<HandleDoc>(definition);
-        while (iterator.HasMoreResults && docs.Count <= take)
-            docs.AddRange(await iterator.ReadNextAsync(ct).ConfigureAwait(false));
-        var items = docs.Take(take).Select(ToStored).ToList();
-        return new HandlePage(items, docs.Count > take ? items[^1].Handle : null);
+        var definition = new QueryDefinition(
+            "SELECT c.handle, c.displayName, c.registeredAt, ARRAY_LENGTH(c.devicePublicKeys) AS devices, c.inboxDisabled " +
+            "FROM c WHERE NOT IS_DEFINED(c.deleting) OR c.deleting = false");
+        var accounts = new List<StoredHandleSummary>();
+        using var iterator = handlesContainer.GetItemQueryIterator<HandleSummaryDoc>(definition);
+        while (iterator.HasMoreResults)
+            foreach (var doc in await iterator.ReadNextAsync(ct).ConfigureAwait(false))
+                if (!string.IsNullOrWhiteSpace(doc.Handle))
+                    accounts.Add(ToSummary(doc));
+        return accounts;
     }
 
     public async Task<InboxPutResult> PutAsync(StoredInboxItem item, InboxLimits limits, CancellationToken ct = default)
@@ -203,6 +206,23 @@ public sealed partial class CosmosRelayStore : IInboxStore, IRelayAdminStore
         return new InboxStats(totals?.N ?? 0, totals?.B ?? 0);
     }
 
+    public async Task<IReadOnlyDictionary<string, InboxStats>> GetAllStatsAsync(DateTimeOffset now, CancellationToken ct = default)
+    {
+        await EnsureInitAsync(ct).ConfigureAwait(false);
+        var definition = new QueryDefinition("SELECT c.handle, c.bytes FROM c WHERE c.expiresAtMs > @now")
+            .WithParameter("@now", now.ToUnixTimeMilliseconds());
+        var totals = new Dictionary<string, (int Count, long Bytes)>(StringComparer.Ordinal);
+        using var iterator = inboxContainer.GetItemQueryIterator<InboxWaitingDoc>(definition);
+        while (iterator.HasMoreResults)
+            foreach (var doc in await iterator.ReadNextAsync(ct).ConfigureAwait(false))
+            {
+                var (count, bytes) = totals.GetValueOrDefault(doc.Handle);
+                totals[doc.Handle] = (count + 1, bytes + doc.Bytes);
+            }
+        return totals.ToDictionary(entry => entry.Key, entry => new InboxStats(entry.Value.Count, entry.Value.Bytes),
+            StringComparer.Ordinal);
+    }
+
     public async Task<int> DeleteAllAsync(string handle, CancellationToken ct = default)
     {
         await EnsureInitAsync(ct).ConfigureAwait(false);
@@ -216,7 +236,7 @@ public sealed partial class CosmosRelayStore : IInboxStore, IRelayAdminStore
     {
         if (delta.IsZero) return;
         await EnsureInitAsync(ct).ConfigureAwait(false);
-        var pk = "usage." + month;
+        var pk = UsagePartitionPrefix + month;
         var id = pk + "." + handle;
         var operations = new[]
         {
@@ -264,12 +284,63 @@ public sealed partial class CosmosRelayStore : IInboxStore, IRelayAdminStore
         var definition = new QueryDefinition("SELECT * FROM c WHERE ARRAY_CONTAINS(@handles, c.handle)")
             .WithParameter("@handles", handles.ToArray());
         using var iterator = adminContainer.GetItemQueryIterator<UsageDoc>(
-            definition, requestOptions: new QueryRequestOptions { PartitionKey = new PartitionKey("usage." + month) });
+            definition, requestOptions: new QueryRequestOptions { PartitionKey = new PartitionKey(UsagePartitionPrefix + month) });
         while (iterator.HasMoreResults)
             foreach (var doc in await iterator.ReadNextAsync(ct).ConfigureAwait(false))
                 result[doc.Handle] = new RelayUsage(
                     doc.InboxWrites, doc.InboxReads, doc.InboxDeletes, doc.BytesWritten, doc.RequestUnits);
         return result;
+    }
+
+    public async Task<IReadOnlyList<RelayUsageRecord>> ListUsageAsync(
+        IReadOnlyCollection<string>? months, CancellationToken ct = default)
+    {
+        await EnsureInitAsync(ct).ConfigureAwait(false);
+        var records = new List<RelayUsageRecord>();
+        if (months is null)
+        {
+            var all = new QueryDefinition("SELECT * FROM c WHERE STARTSWITH(c.pk, @prefix)")
+                .WithParameter("@prefix", UsagePartitionPrefix);
+            await ReadUsageAsync(adminContainer.GetItemQueryIterator<UsageDoc>(all), records, ct).ConfigureAwait(false);
+            return records;
+        }
+
+        foreach (var month in months.Distinct(StringComparer.Ordinal))
+            await ReadUsageAsync(adminContainer.GetItemQueryIterator<UsageDoc>(
+                new QueryDefinition("SELECT * FROM c"),
+                requestOptions: new QueryRequestOptions { PartitionKey = new PartitionKey(UsagePartitionPrefix + month) }),
+                records, ct).ConfigureAwait(false);
+        return records;
+    }
+
+    public async Task MarkOnlineAsync(string month, string handle, CancellationToken ct = default)
+    {
+        await EnsureInitAsync(ct).ConfigureAwait(false);
+        var pk = UsagePartitionPrefix + month;
+        var id = pk + "." + handle;
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                await adminContainer.PatchItemAsync<UsageDoc>(id, new PartitionKey(pk),
+                    [PatchOperation.Set("/online", true)], cancellationToken: ct).ConfigureAwait(false);
+                return;
+            }
+            catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+            {
+                try
+                {
+                    await adminContainer.CreateItemAsync(
+                        new UsageDoc { Id = id, Pk = pk, Handle = handle, Month = month, Online = true },
+                        new PartitionKey(pk), cancellationToken: ct).ConfigureAwait(false);
+                    return;
+                }
+                catch (CosmosException conflict) when (conflict.StatusCode == HttpStatusCode.Conflict)
+                {
+                    // Usage for the month was counted at the same moment; mark it.
+                }
+            }
+        }
     }
 
     public async Task AppendAuditAsync(StoredAuditEntry entry, CancellationToken ct = default)
@@ -280,23 +351,172 @@ public sealed partial class CosmosRelayStore : IInboxStore, IRelayAdminStore
         {
             Id = entry.Id, Pk = AuditPartition, AtMs = entry.At.ToUnixTimeMilliseconds(), Admin = entry.Admin,
             AdminDevice = entry.AdminDevice, Action = entry.Action, Target = entry.Target,
-            Before = entry.Before, After = entry.After
+            Before = entry.Before, After = entry.After, OperationId = entry.OperationId
         }, new PartitionKey(AuditPartition), cancellationToken: ct).ConfigureAwait(false);
     }
 
-    public async Task<IReadOnlyList<StoredAuditEntry>> ListAuditAsync(int max, CancellationToken ct = default)
+    public async Task<AuditPage> ListAuditAsync(AuditQuery query, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        await EnsureInitAsync(ct).ConfigureAwait(false);
+        var sql = new StringBuilder("SELECT * FROM c WHERE c.atMs >= @from AND c.atMs < @until");
+        if (query.Targets is { Count: > 0 }) sql.Append(" AND ARRAY_CONTAINS(@targets, c.target)");
+        sql.Append(" ORDER BY c.atMs DESC");
+        var definition = new QueryDefinition(sql.ToString())
+            .WithParameter("@from", query.From?.ToUnixTimeMilliseconds() ?? 0)
+            .WithParameter("@until", query.Until?.ToUnixTimeMilliseconds() ?? long.MaxValue);
+        if (query.Targets is { Count: > 0 }) definition = definition.WithParameter("@targets", query.Targets.ToArray());
+        var take = Math.Max(1, query.Max);
+        var entries = new List<StoredAuditEntry>(take);
+        var continuation = DecodeCursor(query.Cursor);
+        using var iterator = adminContainer.GetItemQueryIterator<AuditDoc>(definition, continuation,
+            new QueryRequestOptions { PartitionKey = new PartitionKey(AuditPartition), MaxItemCount = take });
+        continuation = null;
+        while (iterator.HasMoreResults && entries.Count == 0)
+        {
+            var page = await iterator.ReadNextAsync(ct).ConfigureAwait(false);
+            entries.AddRange(page.Select(doc => new StoredAuditEntry(doc.Id, DateTimeOffset.FromUnixTimeMilliseconds(doc.AtMs),
+                doc.Admin, doc.AdminDevice, doc.Action, doc.Target, doc.Before, doc.After, doc.OperationId)));
+            continuation = page.ContinuationToken;
+        }
+        return new AuditPage(entries, string.IsNullOrEmpty(continuation) ? null : EncodeCursor(continuation));
+    }
+
+    public async Task SetLastOnlineAsync(string handle, DateTimeOffset at, CancellationToken ct = default)
     {
         await EnsureInitAsync(ct).ConfigureAwait(false);
-        var definition = new QueryDefinition("SELECT * FROM c ORDER BY c.atMs DESC OFFSET 0 LIMIT @take")
-            .WithParameter("@take", Math.Max(1, max));
-        var entries = new List<StoredAuditEntry>();
-        using var iterator = adminContainer.GetItemQueryIterator<AuditDoc>(
-            definition, requestOptions: new QueryRequestOptions { PartitionKey = new PartitionKey(AuditPartition) });
+        await adminContainer.UpsertItemAsync(new LastOnlineDoc
+        {
+            Id = LastOnlinePartition + "." + handle, Pk = LastOnlinePartition, Handle = handle, AtMs = at.ToUnixTimeMilliseconds()
+        }, new PartitionKey(LastOnlinePartition), cancellationToken: ct).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyDictionary<string, DateTimeOffset>> GetLastOnlineAsync(
+        IReadOnlyCollection<string> handles, CancellationToken ct = default)
+    {
+        var result = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
+        if (handles.Count == 0) return result;
+        await EnsureInitAsync(ct).ConfigureAwait(false);
+        var definition = new QueryDefinition("SELECT * FROM c WHERE ARRAY_CONTAINS(@handles, c.handle)")
+            .WithParameter("@handles", handles.ToArray());
+        using var iterator = adminContainer.GetItemQueryIterator<LastOnlineDoc>(
+            definition, requestOptions: new QueryRequestOptions { PartitionKey = new PartitionKey(LastOnlinePartition) });
         while (iterator.HasMoreResults)
             foreach (var doc in await iterator.ReadNextAsync(ct).ConfigureAwait(false))
-                entries.Add(new StoredAuditEntry(doc.Id, DateTimeOffset.FromUnixTimeMilliseconds(doc.AtMs), doc.Admin,
-                    doc.AdminDevice, doc.Action, doc.Target, doc.Before, doc.After));
-        return entries;
+                result[doc.Handle] = DateTimeOffset.FromUnixTimeMilliseconds(doc.AtMs);
+        return result;
+    }
+
+    public async Task DeleteLastOnlineAsync(string handle, CancellationToken ct = default)
+    {
+        await EnsureInitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await adminContainer.DeleteItemAsync<LastOnlineDoc>(
+                LastOnlinePartition + "." + handle, new PartitionKey(LastOnlinePartition), cancellationToken: ct).ConfigureAwait(false);
+        }
+        catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+        }
+    }
+
+    public async Task<IReadOnlyList<StoredAdmin>> ListAdminsAsync(CancellationToken ct = default)
+    {
+        var admins = new Dictionary<string, StoredAdmin>(StringComparer.Ordinal);
+        foreach (var (doc, _) in await ReadAdminDocsAsync(ct).ConfigureAwait(false))
+        {
+            // Relay owners write these by hand: tolerate case and spacing, and read owner only from a JSON true.
+            var fingerprint = RelayAdminApi.NormalizeFingerprint(doc.Id);
+            if (!RelayAdminApi.IsFingerprint(fingerprint)) continue;
+            var admin = new StoredAdmin(fingerprint, doc.IsOwner,
+                doc.AddedAtMs is { } ms ? DateTimeOffset.FromUnixTimeMilliseconds(ms) : null);
+            if (!admins.TryGetValue(fingerprint, out var existing) || !existing.Owner) admins[fingerprint] = admin;
+        }
+        return admins.Values.ToArray();
+    }
+
+    public async Task<bool> AddAdminAsync(string fingerprint, DateTimeOffset addedAt, CancellationToken ct = default)
+    {
+        if ((await ListAdminsAsync(ct).ConfigureAwait(false)).Any(admin => admin.Fingerprint == fingerprint)) return false;
+        try
+        {
+            await adminContainer.CreateItemAsync(
+                new AdminDoc { Id = fingerprint, Pk = AdminsPartition, AddedAtMs = addedAt.ToUnixTimeMilliseconds() },
+                new PartitionKey(AdminsPartition), cancellationToken: ct).ConfigureAwait(false);
+            return true;
+        }
+        catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.Conflict)
+        {
+            return false;
+        }
+    }
+
+    public async Task<AdminRemoveOutcome> RemoveAdminAsync(string fingerprint, CancellationToken ct = default)
+    {
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            var matches = (await ReadAdminDocsAsync(ct).ConfigureAwait(false))
+                .Where(item => RelayAdminApi.NormalizeFingerprint(item.Doc.Id) == fingerprint)
+                .ToArray();
+            if (matches.Length == 0) return AdminRemoveOutcome.NotFound;
+            if (matches.Any(item => item.Doc.IsOwner)) return AdminRemoveOutcome.Owner;
+            try
+            {
+                // The ETag check refuses the delete if a Relay owner made the record an owner in between.
+                foreach (var (doc, etag) in matches)
+                    await adminContainer.DeleteItemAsync<AdminDoc>(doc.Id, new PartitionKey(AdminsPartition),
+                        new ItemRequestOptions { IfMatchEtag = etag }, ct).ConfigureAwait(false);
+                return AdminRemoveOutcome.Removed;
+            }
+            catch (CosmosException ex) when (ex.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.NotFound)
+            {
+                // Changed at the same moment: read it again.
+            }
+        }
+        return AdminRemoveOutcome.NotFound;
+    }
+
+    private async Task<IReadOnlyList<(AdminDoc Doc, string? ETag)>> ReadAdminDocsAsync(CancellationToken ct)
+    {
+        await EnsureInitAsync(ct).ConfigureAwait(false);
+        var docs = new List<(AdminDoc, string?)>();
+        using var iterator = adminContainer.GetItemQueryIterator<AdminDoc>(new QueryDefinition("SELECT * FROM c"),
+            requestOptions: new QueryRequestOptions { PartitionKey = new PartitionKey(AdminsPartition) });
+        while (iterator.HasMoreResults)
+            foreach (var doc in await iterator.ReadNextAsync(ct).ConfigureAwait(false))
+                docs.Add((doc, doc.ETag));
+        return docs;
+    }
+
+    private static async Task ReadUsageAsync(FeedIterator<UsageDoc> iterator, List<RelayUsageRecord> records, CancellationToken ct)
+    {
+        using (iterator)
+        {
+            while (iterator.HasMoreResults)
+                foreach (var doc in await iterator.ReadNextAsync(ct).ConfigureAwait(false))
+                    if (!string.IsNullOrWhiteSpace(doc.Handle) && !string.IsNullOrWhiteSpace(doc.Month))
+                        records.Add(new RelayUsageRecord(doc.Month, doc.Handle,
+                            new RelayUsage(doc.InboxWrites, doc.InboxReads, doc.InboxDeletes, doc.BytesWritten, doc.RequestUnits),
+                            doc.Online));
+        }
+    }
+
+    private static string EncodeCursor(string continuation)
+        => Convert.ToBase64String(Encoding.UTF8.GetBytes(continuation)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+    private static string? DecodeCursor(string? cursor)
+    {
+        if (string.IsNullOrWhiteSpace(cursor)) return null;
+        try
+        {
+            var text = cursor.Replace('-', '+').Replace('_', '/');
+            text = text.PadRight(text.Length + (4 - text.Length % 4) % 4, '=');
+            return Encoding.UTF8.GetString(Convert.FromBase64String(text));
+        }
+        catch (FormatException)
+        {
+            throw new ArgumentException("Invalid cursor.", nameof(cursor));
+        }
     }
 
     /// <summary>Per-sender item key, so one sender cannot pre-empt another sender's envelope id.</summary>
@@ -307,6 +527,12 @@ public sealed partial class CosmosRelayStore : IInboxStore, IRelayAdminStore
         [JsonPropertyName("n")] public int N { get; set; }
         [JsonPropertyName("b")] public long B { get; set; }
         [JsonPropertyName("s")] public int S { get; set; }
+    }
+
+    private sealed class InboxWaitingDoc
+    {
+        [JsonPropertyName("handle")] public string Handle { get; set; } = "";
+        [JsonPropertyName("bytes")] public int Bytes { get; set; }
     }
 
     private sealed class InboxDoc
@@ -325,6 +551,19 @@ public sealed partial class CosmosRelayStore : IInboxStore, IRelayAdminStore
         [JsonPropertyName("ttl")] public int Ttl { get; set; }
     }
 
+    /// <summary>The inbox is on unless an admin switched it off, as in <see cref="ToStored"/>.</summary>
+    internal static StoredHandleSummary ToSummary(HandleSummaryDoc doc)
+        => new(doc.Handle, doc.DisplayName, doc.RegisteredAt, doc.Devices ?? 0, doc.InboxDisabled != true);
+
+    internal sealed class HandleSummaryDoc
+    {
+        [JsonPropertyName("handle")] public string Handle { get; set; } = "";
+        [JsonPropertyName("displayName")] public string? DisplayName { get; set; }
+        [JsonPropertyName("registeredAt")] public DateTimeOffset RegisteredAt { get; set; }
+        [JsonPropertyName("devices")] public int? Devices { get; set; }
+        [JsonPropertyName("inboxDisabled")] public bool? InboxDisabled { get; set; }
+    }
+
     private sealed class UsageDoc
     {
         [JsonPropertyName("id")] public string Id { get; set; } = "";
@@ -336,6 +575,15 @@ public sealed partial class CosmosRelayStore : IInboxStore, IRelayAdminStore
         [JsonPropertyName("inboxDeletes")] public long InboxDeletes { get; set; }
         [JsonPropertyName("bytesWritten")] public long BytesWritten { get; set; }
         [JsonPropertyName("requestUnits")] public double RequestUnits { get; set; }
+        [JsonPropertyName("online")] public bool Online { get; set; }
+    }
+
+    private sealed class LastOnlineDoc
+    {
+        [JsonPropertyName("id")] public string Id { get; set; } = "";
+        [JsonPropertyName("pk")] public string Pk { get; set; } = "";
+        [JsonPropertyName("handle")] public string Handle { get; set; } = "";
+        [JsonPropertyName("atMs")] public long AtMs { get; set; }
     }
 
     private sealed class AuditDoc
@@ -349,5 +597,33 @@ public sealed partial class CosmosRelayStore : IInboxStore, IRelayAdminStore
         [JsonPropertyName("target")] public string Target { get; set; } = "";
         [JsonPropertyName("before")] public string Before { get; set; } = "";
         [JsonPropertyName("after")] public string After { get; set; } = "";
+
+        [JsonPropertyName("operationId")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? OperationId { get; set; }
+    }
+
+    /// <summary>
+    /// <c>{ "id": "&lt;fingerprint&gt;", "pk": "admins", "owner": true }</c>. Relay owners write these by
+    /// hand; Mesh Admin adds <c>addedAtMs</c> and never writes <c>owner</c>.
+    /// </summary>
+    private sealed class AdminDoc
+    {
+        [JsonPropertyName("id")] public string Id { get; set; } = "";
+        [JsonPropertyName("pk")] public string Pk { get; set; } = "";
+
+        [JsonPropertyName("owner")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public JsonElement? Owner { get; set; }
+
+        [JsonPropertyName("addedAtMs")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public long? AddedAtMs { get; set; }
+
+        [JsonPropertyName("_etag")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? ETag { get; set; }
+
+        [JsonIgnore] public bool IsOwner => Owner is { ValueKind: JsonValueKind.True };
     }
 }

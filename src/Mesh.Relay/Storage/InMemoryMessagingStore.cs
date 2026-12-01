@@ -1,10 +1,13 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 
 namespace Mesh.Relay.Storage;
 
 /// <summary>
-/// In-memory Messages v2 inbox, usage counters and audit log for a single relay instance without
-/// Cosmos. State is lost on restart. Request units are estimates of what Cosmos would charge.
+/// In-memory Messages v2 inbox, usage counters with online months, last-online times, audit log and
+/// admin list for a single relay instance without Cosmos. State is lost on restart. Request units are
+/// estimates of what Cosmos would charge. The admin list starts empty: without Cosmos no one is an
+/// admin, and only tests add admins, in code.
 /// </summary>
 public sealed class InMemoryMessagingStore(TimeProvider? clock = null) : IInboxStore, IRelayAdminStore
 {
@@ -15,7 +18,10 @@ public sealed class InMemoryMessagingStore(TimeProvider? clock = null) : IInboxS
 
     private readonly TimeProvider time = clock ?? TimeProvider.System;
     private readonly ConcurrentDictionary<string, List<StoredInboxItem>> inboxes = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, RelayUsage> usage = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<(string Month, string Handle), RelayUsage> usage = new();
+    private readonly ConcurrentDictionary<(string Month, string Handle), bool> onlineMonths = new();
+    private readonly ConcurrentDictionary<string, DateTimeOffset> lastOnline = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, StoredAdmin> admins = new(StringComparer.Ordinal);
     private readonly List<StoredAuditEntry> audit = new();
 
     public Task<InboxPutResult> PutAsync(StoredInboxItem item, InboxLimits limits, CancellationToken ct = default)
@@ -96,6 +102,20 @@ public sealed class InMemoryMessagingStore(TimeProvider? clock = null) : IInboxS
         }
     }
 
+    public Task<IReadOnlyDictionary<string, InboxStats>> GetAllStatsAsync(DateTimeOffset now, CancellationToken ct = default)
+    {
+        var result = new Dictionary<string, InboxStats>(StringComparer.Ordinal);
+        foreach (var (handle, list) in inboxes)
+        {
+            lock (list)
+            {
+                Purge(list, now);
+                if (list.Count > 0) result[handle] = new InboxStats(list.Count, list.Sum(item => (long)item.Bytes));
+            }
+        }
+        return Task.FromResult<IReadOnlyDictionary<string, InboxStats>>(result);
+    }
+
     public Task<int> DeleteAllAsync(string handle, CancellationToken ct = default)
     {
         if (!inboxes.TryRemove(handle, out var list)) return Task.FromResult(0);
@@ -104,7 +124,8 @@ public sealed class InMemoryMessagingStore(TimeProvider? clock = null) : IInboxS
 
     public Task AddUsageAsync(string month, string handle, RelayUsage delta, CancellationToken ct = default)
     {
-        usage.AddOrUpdate(UsageKey(month, handle), delta, (_, existing) => existing.Add(delta));
+        if (delta.IsZero) return Task.CompletedTask;
+        usage.AddOrUpdate((month, handle), delta, (_, existing) => existing.Add(delta));
         return Task.CompletedTask;
     }
 
@@ -113,8 +134,27 @@ public sealed class InMemoryMessagingStore(TimeProvider? clock = null) : IInboxS
     {
         var result = new Dictionary<string, RelayUsage>(StringComparer.Ordinal);
         foreach (var handle in handles)
-            if (usage.TryGetValue(UsageKey(month, handle), out var value)) result[handle] = value;
+            if (usage.TryGetValue((month, handle), out var value)) result[handle] = value;
         return Task.FromResult<IReadOnlyDictionary<string, RelayUsage>>(result);
+    }
+
+    public Task<IReadOnlyList<RelayUsageRecord>> ListUsageAsync(
+        IReadOnlyCollection<string>? months, CancellationToken ct = default)
+    {
+        var wanted = months?.ToHashSet(StringComparer.Ordinal);
+        var keys = usage.Keys.Concat(onlineMonths.Keys).Distinct()
+            .Where(key => wanted is null || wanted.Contains(key.Month));
+        var records = keys
+            .Select(key => new RelayUsageRecord(key.Month, key.Handle,
+                usage.TryGetValue(key, out var value) ? value : RelayUsage.Zero, onlineMonths.ContainsKey(key)))
+            .ToArray();
+        return Task.FromResult<IReadOnlyList<RelayUsageRecord>>(records);
+    }
+
+    public Task MarkOnlineAsync(string month, string handle, CancellationToken ct = default)
+    {
+        onlineMonths[(month, handle)] = true;
+        return Task.CompletedTask;
     }
 
     public Task AppendAuditAsync(StoredAuditEntry entry, CancellationToken ct = default)
@@ -127,15 +167,76 @@ public sealed class InMemoryMessagingStore(TimeProvider? clock = null) : IInboxS
         return Task.CompletedTask;
     }
 
-    public Task<IReadOnlyList<StoredAuditEntry>> ListAuditAsync(int max, CancellationToken ct = default)
+    public Task<AuditPage> ListAuditAsync(AuditQuery query, CancellationToken ct = default)
     {
+        ArgumentNullException.ThrowIfNull(query);
+        var targets = query.Targets is { Count: > 0 } ? query.Targets.ToHashSet(StringComparer.Ordinal) : null;
+        var skip = 0;
+        if (!string.IsNullOrWhiteSpace(query.Cursor)
+            && (!int.TryParse(query.Cursor, NumberStyles.None, CultureInfo.InvariantCulture, out skip) || skip < 0))
+            throw new ArgumentException("Invalid cursor.", nameof(query));
+        StoredAuditEntry[] matching;
         lock (audit)
-            return Task.FromResult<IReadOnlyList<StoredAuditEntry>>(
-                audit.OrderByDescending(entry => entry.At).Take(Math.Max(1, max)).ToArray());
+            matching = audit
+                .Select((entry, index) => (Entry: entry, Index: index))
+                .Where(item => (query.From is null || item.Entry.At >= query.From)
+                               && (query.Until is null || item.Entry.At < query.Until)
+                               && (targets is null || targets.Contains(item.Entry.Target)))
+                .OrderByDescending(item => item.Entry.At)
+                .ThenByDescending(item => item.Index)
+                .Select(item => item.Entry)
+                .ToArray();
+        var take = Math.Max(1, query.Max);
+        var page = matching.Skip(skip).Take(take).ToArray();
+        var next = skip + page.Length < matching.Length ? (skip + page.Length).ToString(CultureInfo.InvariantCulture) : null;
+        return Task.FromResult(new AuditPage(page, next));
+    }
+
+    public Task SetLastOnlineAsync(string handle, DateTimeOffset at, CancellationToken ct = default)
+    {
+        lastOnline[handle] = at;
+        return Task.CompletedTask;
+    }
+
+    public Task<IReadOnlyDictionary<string, DateTimeOffset>> GetLastOnlineAsync(
+        IReadOnlyCollection<string> handles, CancellationToken ct = default)
+    {
+        var result = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
+        foreach (var handle in handles)
+            if (lastOnline.TryGetValue(handle, out var at)) result[handle] = at;
+        return Task.FromResult<IReadOnlyDictionary<string, DateTimeOffset>>(result);
+    }
+
+    public Task DeleteLastOnlineAsync(string handle, CancellationToken ct = default)
+    {
+        lastOnline.TryRemove(handle, out _);
+        return Task.CompletedTask;
+    }
+
+    public Task<IReadOnlyList<StoredAdmin>> ListAdminsAsync(CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<StoredAdmin>>(admins.Values.ToArray());
+
+    public Task<bool> AddAdminAsync(string fingerprint, DateTimeOffset addedAt, CancellationToken ct = default)
+        => Task.FromResult(admins.TryAdd(fingerprint, new StoredAdmin(fingerprint, false, addedAt)));
+
+    public Task<AdminRemoveOutcome> RemoveAdminAsync(string fingerprint, CancellationToken ct = default)
+    {
+        if (!admins.TryGetValue(fingerprint, out var admin)) return Task.FromResult(AdminRemoveOutcome.NotFound);
+        if (admin.Owner) return Task.FromResult(AdminRemoveOutcome.Owner);
+        return Task.FromResult(admins.TryRemove(new KeyValuePair<string, StoredAdmin>(fingerprint, admin))
+            ? AdminRemoveOutcome.Removed
+            : AdminRemoveOutcome.NotFound);
+    }
+
+    /// <summary>
+    /// Tests only: puts an admin record on the list as a Relay owner would by hand, including owner admins.
+    /// </summary>
+    public void PutAdminRecord(StoredAdmin admin)
+    {
+        ArgumentNullException.ThrowIfNull(admin);
+        admins[admin.Fingerprint] = admin;
     }
 
     private static void Purge(List<StoredInboxItem> list, DateTimeOffset now)
         => list.RemoveAll(item => item.ExpiresAt <= now);
-
-    private static string UsageKey(string month, string handle) => month + "|" + handle;
 }

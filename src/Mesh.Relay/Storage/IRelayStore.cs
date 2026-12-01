@@ -270,12 +270,8 @@ public interface IRelayStore
     /// <summary>Messages v2: switches the account's inbox on or off. Returns false if the handle is missing.</summary>
     Task<bool> SetInboxEnabledAsync(string handle, bool enabled, CancellationToken ct = default);
 
-    /// <summary>
-    /// Admin center: registered accounts in handle order whose handle or display name contains
-    /// <paramref name="query"/> (case insensitive; null or blank lists all). <paramref name="cursor"/> is
-    /// the opaque value from the previous page.
-    /// </summary>
-    Task<HandlePage> ListHandlesAsync(string? query, string? cursor, int max, CancellationToken ct = default);
+    /// <summary>Mesh Admin: every registered account, without keys or push tokens.</summary>
+    Task<IReadOnlyList<StoredHandleSummary>> ListHandleSummariesAsync(CancellationToken ct = default);
 
     /// <summary>Loads an administrative per-handle rate-policy override, or null for defaults.</summary>
     Task<HandleRatePolicy?> GetHandleRatePolicyAsync(string handle, CancellationToken ct = default);

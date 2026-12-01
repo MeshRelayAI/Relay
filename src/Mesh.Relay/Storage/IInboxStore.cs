@@ -62,6 +62,9 @@ public interface IInboxStore
 
     Task<InboxStats> GetStatsAsync(string handle, DateTimeOffset now, CancellationToken ct = default);
 
+    /// <summary>Unexpired waiting items per account, for every account that has any.</summary>
+    Task<IReadOnlyDictionary<string, InboxStats>> GetAllStatsAsync(DateTimeOffset now, CancellationToken ct = default);
+
     /// <summary>Removes every item for a handle (account deletion). Returns how many were removed.</summary>
     Task<int> DeleteAllAsync(string handle, CancellationToken ct = default);
 }
@@ -78,6 +81,10 @@ public sealed record RelayUsage(long InboxWrites, long InboxReads, long InboxDel
     public bool IsZero => InboxWrites == 0 && InboxReads == 0 && InboxDeletes == 0 && BytesWritten == 0 && RequestUnits == 0;
 }
 
+/// <summary>
+/// One admin change. <see cref="Admin"/> is the admin key's fingerprint and <see cref="AdminDevice"/> is
+/// empty; entries written before Mesh Admin hold the admin's handle and device instead.
+/// </summary>
 public sealed record StoredAuditEntry(
     string Id,
     DateTimeOffset At,
@@ -86,9 +93,39 @@ public sealed record StoredAuditEntry(
     string Action,
     string Target,
     string Before,
-    string After);
+    string After,
+    string? OperationId = null);
 
-/// <summary>Admin center persistence: monthly usage counters and the audit log.</summary>
+/// <summary>Newest-first audit entries, optionally for some targets and a time range [From, Until).</summary>
+public sealed record AuditQuery(
+    IReadOnlyCollection<string>? Targets,
+    DateTimeOffset? From,
+    DateTimeOffset? Until,
+    string? Cursor,
+    int Max);
+
+public sealed record AuditPage(IReadOnlyList<StoredAuditEntry> Entries, string? NextCursor);
+
+/// <summary>One account's usage in one month. <see cref="Online"/> marks a month the account was seen online.</summary>
+public sealed record RelayUsageRecord(string Month, string Handle, RelayUsage Usage, bool Online);
+
+/// <summary>
+/// An admin on the Relay's admin list: a Mesh Admin key fingerprint. Owner admins are set by hand in
+/// the database and can't be removed in Mesh Admin.
+/// </summary>
+public sealed record StoredAdmin(string Fingerprint, bool Owner, DateTimeOffset? AddedAt);
+
+public enum AdminRemoveOutcome
+{
+    Removed = 0,
+    NotFound = 1,
+    Owner = 2
+}
+
+/// <summary>
+/// Admin persistence: monthly usage counters with online months, last-online times, the audit log and
+/// the admin list.
+/// </summary>
 public interface IRelayAdminStore
 {
     /// <summary>Adds a usage delta for one account and month ("yyyy-MM").</summary>
@@ -97,11 +134,40 @@ public interface IRelayAdminStore
     Task<IReadOnlyDictionary<string, RelayUsage>> GetUsageAsync(
         string month, IReadOnlyCollection<string> handles, CancellationToken ct = default);
 
+    /// <summary>Every account's usage in <paramref name="months"/>, or in every month when null.</summary>
+    Task<IReadOnlyList<RelayUsageRecord>> ListUsageAsync(IReadOnlyCollection<string>? months, CancellationToken ct = default);
+
+    /// <summary>Marks a month in which the account was online (its usage record is created if needed).</summary>
+    Task MarkOnlineAsync(string month, string handle, CancellationToken ct = default);
+
     Task AppendAuditAsync(StoredAuditEntry entry, CancellationToken ct = default);
 
-    /// <summary>Newest first.</summary>
-    Task<IReadOnlyList<StoredAuditEntry>> ListAuditAsync(int max, CancellationToken ct = default);
+    Task<AuditPage> ListAuditAsync(AuditQuery query, CancellationToken ct = default);
+
+    /// <summary>Saves when an account was last online (one small record per account).</summary>
+    Task SetLastOnlineAsync(string handle, DateTimeOffset at, CancellationToken ct = default);
+
+    Task<IReadOnlyDictionary<string, DateTimeOffset>> GetLastOnlineAsync(
+        IReadOnlyCollection<string> handles, CancellationToken ct = default);
+
+    /// <summary>Removes an account's last-online record (account deletion).</summary>
+    Task DeleteLastOnlineAsync(string handle, CancellationToken ct = default);
+
+    /// <summary>The admin list, read on every admin request so changes apply at once on every instance.</summary>
+    Task<IReadOnlyList<StoredAdmin>> ListAdminsAsync(CancellationToken ct = default);
+
+    /// <summary>Adds an admin that is never an owner. False when the fingerprint is already an admin.</summary>
+    Task<bool> AddAdminAsync(string fingerprint, DateTimeOffset addedAt, CancellationToken ct = default);
+
+    /// <summary>Removes an admin. Owner admins are refused.</summary>
+    Task<AdminRemoveOutcome> RemoveAdminAsync(string fingerprint, CancellationToken ct = default);
 }
 
-/// <summary>One page of registered accounts for the admin center.</summary>
-public sealed record HandlePage(IReadOnlyList<StoredHandle> Handles, string? NextCursor);
+
+/// <summary>What Mesh Admin lists for an account, without its keys or push tokens.</summary>
+public sealed record StoredHandleSummary(
+    string Handle,
+    string? DisplayName,
+    DateTimeOffset RegisteredAt,
+    int Devices,
+    bool InboxEnabled);

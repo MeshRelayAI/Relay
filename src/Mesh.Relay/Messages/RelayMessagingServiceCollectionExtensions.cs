@@ -4,7 +4,7 @@ namespace Mesh.Relay.Messages;
 
 public static class RelayMessagingServiceCollectionExtensions
 {
-    /// <summary>Registers Messages v2 delivery, the inbox, usage counting and the admin center.</summary>
+    /// <summary>Registers Messages v2 delivery, the inbox, usage counting, last-online times and the admin center.</summary>
     public static IServiceCollection AddRelayMessaging(
         this IServiceCollection services,
         RelayMessagingOptions options,
@@ -15,6 +15,7 @@ public static class RelayMessagingServiceCollectionExtensions
         services.AddSingleton(inbox);
         services.AddSingleton(adminStore);
         services.AddSingleton<RelayUsageMeter>();
+        services.AddSingleton<RelayLastOnline>();
         services.AddHostedService<RelayUsageFlusher>();
         services.AddSingleton<RelayMessaging>();
         services.AddSingleton<RelayAdminCenter>();

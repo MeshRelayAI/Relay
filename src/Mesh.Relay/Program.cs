@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading.RateLimiting;
+using Mesh.Relay.Admin;
 using Mesh.Relay.Backplane;
 using Mesh.Relay.Hub;
 #if MESH_TEST_RELAY_FAULTS
@@ -122,6 +123,9 @@ builder.Services.AddSingleton<ConnectionRegistry>();
 builder.Services.AddSingleton<MeshRouter>();
 builder.Services.AddSingleton<RelayFrameDedup>();
 builder.Services.AddRelayMessaging(messagingOptions, inboxStore, adminStore);
+// Mesh Admin's signed endpoint. Each signed request works once; Redis shares that across instances.
+builder.Services.AddRelayAdminEndpoint(
+    string.IsNullOrWhiteSpace(redisConn) ? null : new RedisRelayAdminReplayGuard(redisConn));
 #if MESH_TEST_RELAY_FAULTS
 builder.Services.AddSingleton(liveFaultStore);
 builder.Services.AddSingleton<LiveFaultHandshakeObserver>();
@@ -169,7 +173,19 @@ builder.Services.AddRateLimiter(o =>
 var app = builder.Build();
 #if MESH_TEST_RELAY_FAULTS
 liveFaultStore.CleanupExpired();
+// Tests add admins in code: outside production, the test-relay build seeds its in-memory admin list.
+var testAdminFingerprints = Config(builder.Configuration, "MESH_TEST_RELAY_ADMIN_FINGERPRINTS", "Mesh:TestRelayAdminFingerprints");
+if (liveFaultEnvironment && adminStore is InMemoryMessagingStore testAdminStore && !string.IsNullOrWhiteSpace(testAdminFingerprints))
+    foreach (var value in testAdminFingerprints.Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries))
+        if (RelayAdminApi.IsFingerprint(RelayAdminApi.NormalizeFingerprint(value)))
+            testAdminStore.PutAdminRecord(new StoredAdmin(RelayAdminApi.NormalizeFingerprint(value), false, clock.GetUtcNow()));
 #endif
+if (messagingOptions.UnrecognizedAdminSwitch is { } adminSwitch)
+    app.Logger.LogWarning(
+        "MESH_RELAY_ADMINS is \"{Value}\", so the admin endpoint is off. It takes only true or false; admins are on the admin list in Cosmos.",
+        adminSwitch);
+if (messagingOptions.AdminEndpointEnabled && !metadataStorage)
+    app.Logger.LogWarning("The admin endpoint is on, but without Cosmos the Relay has no admins.");
 
 var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
 var brokerHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
@@ -196,11 +212,12 @@ app.MapPost(MessagePushProtocol.PeekRoute, async (
 var router = app.Services.GetRequiredService<MeshRouter>();
 var registry = app.Services.GetRequiredService<ConnectionRegistry>();
 var connectorCatalog = app.Services.GetRequiredService<Mesh.Relay.RelayConnectorCatalog>();
+var adminCenter = app.Services.GetRequiredService<RelayAdminCenter>();
 await backplane.StartAsync((toHandle, deliveryJson) =>
     router.DeliverFromBackplaneAsync(toHandle, deliveryJson));
 
 // ---- Health ---------------------------------------------------------------
-var transportCapabilities = Mesh.Relay.RelayTransportCapabilities.Current(metadataStorage);
+var transportCapabilities = Mesh.Relay.RelayTransportCapabilities.Current(metadataStorage, messagingOptions.AdminEndpointEnabled);
 app.MapGet("/", () => Results.Ok(new
 {
     service = "Mesh.Relay",
@@ -943,7 +960,7 @@ app.MapDelete("/handles/{handle}", async (string handle, [Microsoft.AspNetCore.M
 
     var removed = await store.DeleteHandleAsync(key);
     await inboxStore.DeleteAllAsync(key);
-    await backplane.ClearPresenceAsync(key);
+    await adminCenter.ForgetDeletedAccountAsync(key);
     app.Logger.LogInformation("handle deleted: {Handle}", key);
     return removed ? Results.Ok(new { deleted = key }) : Results.NotFound();
 });
@@ -1197,6 +1214,10 @@ app.MapGet("/u/{handle}", (string handle) =>
 """;
     return Results.Content(html, "text/html");
 });
+
+// ---- Mesh Admin ------------------------------------------------------------
+// Off (404 for everyone) unless MESH_RELAY_ADMINS=true. Admins are key fingerprints in Cosmos.
+app.MapRelayAdminEndpoints(messagingOptions.AdminEndpointEnabled);
 
 // ---- SignalR transport hub ------------------------------------------------
 app.MapHub<MeshHub>(MeshHubProtocol.Route);

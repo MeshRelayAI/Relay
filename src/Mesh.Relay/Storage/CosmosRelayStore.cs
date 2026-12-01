@@ -13,7 +13,7 @@ namespace Mesh.Relay.Storage;
 /// <see cref="IInboxStore"/> and the admin center's <see cref="IRelayAdminStore"/>.
 ///
 /// The relay never persists sync, attachment or agent payloads. The only ciphertext it keeps is the
-/// Messages v2 inbox: opt-in per account, text sized, expiring, and deleted once collected.
+/// Messages v2 inbox: on unless an admin switched it off, text sized, expiring, and deleted once collected.
 ///
 /// Containers are provisioned idempotently on first use (<see cref="RelayDurableCategories.Allowed"/>):
 /// <list type="bullet">
@@ -26,7 +26,7 @@ namespace Mesh.Relay.Storage;
 ///   <item>"services" (partition key "/serviceId"): published capabilities and reputation.</item>
 ///   <item>"inbox" (partition key "/handle"): Messages v2 envelopes waiting for an offline recipient
 ///   whose inbox is on (unless an admin switched it off), expired by native per-item TTL.</item>
-///   <item>"relay-admin" (partition key "/pk"): monthly usage counters and the admin audit log.</item>
+///   <item>"relay-admin" (partition key "/pk"): monthly usage counters, last-online times and the admin audit log.</item>
 /// </list>
 ///
 /// There is intentionally NO device-queue, agent-routing payload, or attachment/blob container:

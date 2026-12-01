@@ -4,23 +4,7 @@ using Mesh.Shared;
 
 namespace Mesh.Relay.Messages;
 
-/// <summary>One MESH_RELAY_ADMINS entry: a handle, optionally pinned to its recovery key fingerprint.</summary>
-public sealed record RelayAdminEntry(string Handle, string? RecoveryFingerprint)
-{
-    /// <summary>True when the stored account matches this entry (handle and, when pinned, the recovery key).</summary>
-    public bool Matches(StoredHandle account)
-    {
-        ArgumentNullException.ThrowIfNull(account);
-        if (!string.Equals(MessagesV2Protocol.NormalizeHandle(account.Handle), Handle, StringComparison.Ordinal))
-            return false;
-        if (RecoveryFingerprint is null) return true;
-        return !string.IsNullOrWhiteSpace(account.RecoveryPublicKey)
-               && RelayAdminProtocol.RecoveryFingerprint(account.RecoveryPublicKey)
-                   .StartsWith(RecoveryFingerprint, StringComparison.Ordinal);
-    }
-}
-
-/// <summary>Messages v2 inbox limits and admin configuration, read from the environment at startup.</summary>
+/// <summary>Messages v2 inbox limits and the admin endpoint switch, read from the environment at startup.</summary>
 public sealed record RelayMessagingOptions(
     TimeSpan InboxTtl,
     int MaxInboxItemBytes,
@@ -28,10 +12,20 @@ public sealed record RelayMessagingOptions(
     long MaxInboxBytes,
     int MaxInboxItemsPerSender,
     double CostPerMillionRequestUnits,
-    IReadOnlyList<RelayAdminEntry> Admins,
+    bool AdminEndpointEnabled,
     TimeSpan UsageFlushInterval)
 {
-    public const int MinFingerprintLength = 16;
+    /// <summary>
+    /// How often one account's last-online time may be saved. Reconnects in between stay in memory,
+    /// so an account costs at most one small Cosmos write per interval.
+    /// </summary>
+    public TimeSpan LastOnlineWriteInterval { get; init; } = TimeSpan.FromHours(1);
+
+    /// <summary>
+    /// The MESH_RELAY_ADMINS value when it is neither "true" nor "false" (for example an old list of
+    /// handles). The admin endpoint stays off and the Relay logs it at startup.
+    /// </summary>
+    public string? UnrecognizedAdminSwitch { get; init; }
 
     public static RelayMessagingOptions Default { get; } = new(
         TimeSpan.FromHours(72),
@@ -39,8 +33,8 @@ public sealed record RelayMessagingOptions(
         500,
         8L * 1024 * 1024,
         100,
-        RelayAdminProtocol.DefaultCostPerMillionRequestUnits,
-        Array.Empty<RelayAdminEntry>(),
+        RelayAdminApi.DefaultCostPerMillionRequestUnits,
+        false,
         TimeSpan.FromMinutes(1));
 
     public InboxLimits Limits => new(MaxInboxItems, MaxInboxBytes, MaxInboxItemsPerSender);
@@ -50,6 +44,7 @@ public sealed record RelayMessagingOptions(
     {
         ArgumentNullException.ThrowIfNull(read);
         var d = Default;
+        var (adminEndpoint, unrecognized) = ParseAdminSwitch(read("MESH_RELAY_ADMINS"));
         return d with
         {
             InboxTtl = TimeSpan.FromHours(Int(read("MESH_INBOX_TTL_HOURS"), (int)d.InboxTtl.TotalHours, 1, 24 * 14)),
@@ -59,33 +54,21 @@ public sealed record RelayMessagingOptions(
             MaxInboxItemsPerSender = Int(read("MESH_INBOX_MAX_PER_SENDER"), d.MaxInboxItemsPerSender, 1, 100_000),
             CostPerMillionRequestUnits = double.TryParse(read("MESH_COSMOS_COST_PER_MILLION_RU"), NumberStyles.Float,
                 CultureInfo.InvariantCulture, out var cost) && cost >= 0 ? cost : d.CostPerMillionRequestUnits,
-            Admins = ParseAdmins(read("MESH_RELAY_ADMINS")),
+            AdminEndpointEnabled = adminEndpoint,
+            UnrecognizedAdminSwitch = unrecognized,
             UsageFlushInterval = TimeSpan.FromSeconds(Int(read("MESH_USAGE_FLUSH_SECONDS"), (int)d.UsageFlushInterval.TotalSeconds, 5, 3600))
         };
     }
 
     /// <summary>
-    /// Parses "alice, bob:3f2a9c...". A fingerprint shorter than <see cref="MinFingerprintLength"/> hex
-    /// characters is rejected so an entry cannot be pinned to a guessable prefix.
+    /// MESH_RELAY_ADMINS only turns Mesh Admin's endpoint on or off; it lists no admins. "true" turns it on.
+    /// Unset, "false" or anything else leaves it off; anything but "true" and "false" is returned so it can
+    /// be logged.
     /// </summary>
-    public static IReadOnlyList<RelayAdminEntry> ParseAdmins(string? value)
+    public static (bool Enabled, string? Unrecognized) ParseAdminSwitch(string? value)
     {
-        if (string.IsNullOrWhiteSpace(value)) return Array.Empty<RelayAdminEntry>();
-        var entries = new List<RelayAdminEntry>();
-        foreach (var raw in value.Split([',', ';', ' ', '\n', '\r', '\t'], StringSplitOptions.RemoveEmptyEntries))
-        {
-            var parts = raw.Split(':', 2);
-            var handle = MessagesV2Protocol.NormalizeHandle(parts[0]);
-            if (handle.Length == 0) continue;
-            string? fingerprint = null;
-            if (parts.Length == 2)
-            {
-                fingerprint = parts[1].Trim().ToLowerInvariant();
-                if (fingerprint.Length < MinFingerprintLength || !fingerprint.All(Uri.IsHexDigit)) continue;
-            }
-            entries.Add(new RelayAdminEntry(handle, fingerprint));
-        }
-        return entries;
+        if (string.IsNullOrWhiteSpace(value)) return (false, null);
+        return bool.TryParse(value.Trim(), out var enabled) ? (enabled, null) : (false, value.Trim());
     }
 
     private static int Int(string? value, int fallback, int min, int max)
