@@ -11,14 +11,25 @@ namespace Mesh.Relay.Messages;
 /// </summary>
 public static class AccountChainRules
 {
-    public static (IReadOnlyList<CustodyEntry>? Chain, string? Error) Apply(StoredHandle account, AccountChainAppendRequest? request)
+    /// <summary>The chain contacts read: the stored chain, or the registration genesis before any append.</summary>
+    public static IReadOnlyList<CustodyEntry> CurrentChain(StoredHandle account, IReadOnlyList<CustodyEntry> stored)
     {
         ArgumentNullException.ThrowIfNull(account);
+        ArgumentNullException.ThrowIfNull(stored);
+        return stored.Count > 0 ? stored
+            : account.CustodyAuthority is { Generation: 0, Action: CustodyAction.Genesis } genesis ? [genesis] : [];
+    }
+
+    public static (IReadOnlyList<CustodyEntry>? Chain, string? Error) Apply(
+        StoredHandle account, IReadOnlyList<CustodyEntry> stored, AccountChainAppendRequest? request)
+    {
+        ArgumentNullException.ThrowIfNull(account);
+        ArgumentNullException.ThrowIfNull(stored);
         if (request?.Entry is not { } entry) return (null, "invalid_entry");
         var handle = MessagesV2Protocol.NormalizeHandle(account.Handle);
         if (!string.Equals(MessagesV2Protocol.NormalizeHandle(entry.Handle), handle, StringComparison.Ordinal))
             return (null, "wrong_account");
-        var current = account.CurrentTrustChain();
+        var current = CurrentChain(account, stored);
         if (current.Any(existing => string.Equals(existing.EntryHash, entry.EntryHash, StringComparison.Ordinal)))
             return (current, null);
         var listed = account.DevicePublicKeys.ToHashSet(StringComparer.Ordinal);
@@ -29,7 +40,7 @@ public static class AccountChainRules
             if (!listed.Contains(entry.SubjectDeviceKey)) return (null, "device_not_listed");
             // Until a device adopts the chain, any listed device may start it: contacts already trust that device.
             var trust = AccountTrust.Evaluate(handle, current);
-            if (account.TrustChain.Count > 0 && trust.Valid && trust.Devices.Any(listed.Contains)
+            if (stored.Count > 0 && trust.Valid && trust.Devices.Any(listed.Contains)
                 && !HasRecoveryProof(account, entry, request.RecoverySignature))
                 return (null, "signed_devices_listed");
             return ([entry], null);

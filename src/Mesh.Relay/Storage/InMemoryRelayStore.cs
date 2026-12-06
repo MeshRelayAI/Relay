@@ -17,6 +17,7 @@ public sealed class InMemoryRelayStore : IRelayStore
 {
     private readonly ConcurrentDictionary<string, StoredHandle> handles = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, StoredHandle> deletingHandles = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, List<TrustChainSlot>> trustChains = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, DateTimeOffset>> invites = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, StoredService> services = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, HandleRatePolicy> ratePolicies = new(StringComparer.OrdinalIgnoreCase);
@@ -92,6 +93,7 @@ public sealed class InMemoryRelayStore : IRelayStore
                 return Task.FromResult(false);
             invites.TryRemove(normalized, out _);
             ratePolicies.TryRemove(normalized, out _);
+            trustChains.TryRemove(normalized, out _);
             deletingHandles.TryRemove(normalized, out _);
             return Task.FromResult(true);
         }
@@ -229,18 +231,42 @@ public sealed class InMemoryRelayStore : IRelayStore
         }
     }
 
+    public Task<(StoredHandle Account, IReadOnlyList<CustodyEntry> Chain)?> GetTrustChainAsync(
+        string handle, CancellationToken ct = default)
+    {
+        var normalized = NormalizeHandle(handle);
+        lock (HandleGate(normalized))
+        {
+            if (!handles.TryGetValue(normalized, out var rec))
+                return Task.FromResult<(StoredHandle, IReadOnlyList<CustodyEntry>)?>(null);
+            var chain = TrustChainSlots.Current(trustChains.GetValueOrDefault(normalized) ?? []);
+            lock (rec)
+                return Task.FromResult<(StoredHandle, IReadOnlyList<CustodyEntry>)?>((Clone(rec), chain));
+        }
+    }
+
+    // The chain is kept apart from the record, in slots as the Cosmos store keeps it (TrustChainSlots).
     public Task<(IReadOnlyList<CustodyEntry>? Chain, string? Error)?> UpdateTrustChainAsync(
         string handle,
-        Func<StoredHandle, (IReadOnlyList<CustodyEntry>? Chain, string? Error)> update,
+        Func<StoredHandle, IReadOnlyList<CustodyEntry>, (IReadOnlyList<CustodyEntry>? Chain, string? Error)> update,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(update);
-        if (!handles.TryGetValue(NormalizeHandle(handle), out var rec))
-            return Task.FromResult<(IReadOnlyList<CustodyEntry>?, string?)?>(null);
-        lock (rec)
+        var normalized = NormalizeHandle(handle);
+        lock (HandleGate(normalized))
         {
-            var result = update(Clone(rec));
-            if (result.Chain is not null) rec.TrustChain = result.Chain.ToArray();
+            if (!handles.TryGetValue(normalized, out var rec))
+                return Task.FromResult<(IReadOnlyList<CustodyEntry>?, string?)?>(null);
+            var slots = trustChains.GetOrAdd(normalized, static _ => []);
+            (IReadOnlyList<CustodyEntry>? Chain, string? Error) result;
+            lock (rec)
+                result = update(Clone(rec), TrustChainSlots.Current(slots));
+            if (result.Chain is not null)
+            {
+                var write = TrustChainSlots.Plan(slots, result.Chain);
+                slots.RemoveAll(slot => write.Remove.Contains(slot.Slot));
+                slots.AddRange(write.Add);
+            }
             return Task.FromResult<(IReadOnlyList<CustodyEntry>?, string?)?>(result);
         }
     }
@@ -493,7 +519,6 @@ public sealed class InMemoryRelayStore : IRelayStore
                 AuthGeneration = r.AuthGeneration,
                 CustodyHead = r.CustodyHead,
                 CustodyAuthority = r.CustodyAuthority,
-                TrustChain = r.TrustChain.ToArray(),
                 DevicePublicKeys = r.DevicePublicKeys.ToList(),
                 RecoveryPublicKey = r.RecoveryPublicKey,
                 DeviceNames = new Dictionary<string, string>(r.DeviceNames),

@@ -39,17 +39,6 @@ public sealed class StoredHandle
     public CustodyEntry? CustodyAuthority { get; set; }
 
     /// <summary>
-    /// The account's trust chain for contacts (<see cref="AccountTrust"/>). Empty until a device first appends to
-    /// it; until then the chain is the genesis <see cref="CustodyAuthority"/>.
-    /// </summary>
-    public IReadOnlyList<CustodyEntry> TrustChain { get; set; } = Array.Empty<CustodyEntry>();
-
-    /// <summary>The trust chain contacts read: <see cref="TrustChain"/>, or the genesis authority before any append.</summary>
-    public IReadOnlyList<CustodyEntry> CurrentTrustChain()
-        => TrustChain.Count > 0 ? TrustChain
-            : CustodyAuthority is { Generation: 0, Action: CustodyAction.Genesis } genesis ? [genesis] : Array.Empty<CustodyEntry>();
-
-    /// <summary>
     /// The handle's recovery public key, captured at registration. Used to authorize a brand-new
     /// device via <c>POST /handles/{handle}/recover</c> when no existing device can issue a link
     /// invite. Null when the handle was registered without recovery support. First writer wins:
@@ -165,7 +154,7 @@ public interface IRelayStore
 
     /// <summary>
     /// Removes a handle registration entirely, freeing the name to be claimed again. Also drops the
-    /// handle's pending invites and administrative rate policy. Returns false if the handle did not
+    /// handle's pending invites, trust chain and administrative rate policy. Returns false if the handle did not
     /// exist. Callers must authenticate the request before calling this.
     /// </summary>
     Task<bool> DeleteHandleAsync(string handle, CancellationToken ct = default);
@@ -223,13 +212,20 @@ public interface IRelayStore
         CancellationToken ct = default);
 
     /// <summary>
-    /// Replaces an account's trust chain with what <paramref name="update"/> returns for the current record,
-    /// atomically with other writers. The update returns the new chain, or an error to keep the old one.
-    /// Null when the handle does not exist.
+    /// Loads an account and its trust chain (<see cref="AccountTrust"/>), which is stored apart from the handle
+    /// record. The chain is empty until a device first appends to it. Null when the handle does not exist.
+    /// </summary>
+    Task<(StoredHandle Account, IReadOnlyList<CustodyEntry> Chain)?> GetTrustChainAsync(
+        string handle, CancellationToken ct = default);
+
+    /// <summary>
+    /// Changes an account's trust chain to what <paramref name="update"/> returns for the account and its stored
+    /// chain, atomically with other writers. The update returns the new chain, or an error to keep the old one;
+    /// an error or an unchanged chain writes nothing. Null when the handle does not exist.
     /// </summary>
     Task<(IReadOnlyList<CustodyEntry>? Chain, string? Error)?> UpdateTrustChainAsync(
         string handle,
-        Func<StoredHandle, (IReadOnlyList<CustodyEntry>? Chain, string? Error)> update,
+        Func<StoredHandle, IReadOnlyList<CustodyEntry>, (IReadOnlyList<CustodyEntry>? Chain, string? Error)> update,
         CancellationToken ct = default);
 
     /// <summary>Registers or refreshes a device's push token (APNs/FCM) under a handle. No-op if the handle is missing.</summary>

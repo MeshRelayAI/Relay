@@ -20,6 +20,8 @@ namespace Mesh.Relay.Storage;
 ///   <item>"handles" (partition key "/handle"): one document per registered handle, holding its
 ///   device and recovery public keys, auth generation, custody head, device directory metadata,
 ///   agent-routing selection, and push-token metadata.</item>
+///   <item>"trust-chains" (partition key "/handle"): each account's trust chain, one document per entry
+///   (<see cref="TrustChainSlots"/>).</item>
 ///   <item>"rate-policies" (partition key "/handle"): administrative per-handle rate-policy overrides.</item>
 ///   <item>"invites" (partition key "/handle"): single-use link invites, expired automatically via
 ///   native per-item TTL (container DefaultTimeToLive = -1).</item>
@@ -44,6 +46,7 @@ public sealed partial class CosmosRelayStore : IRelayStore
     public static IReadOnlyList<string> ProvisionedContainers { get; } = new[]
     {
         "handles",
+        TrustChainsContainerName,
         "rate-policies",
         "invites",
         "services",
@@ -115,6 +118,10 @@ public sealed partial class CosmosRelayStore : IRelayStore
 
             handlesContainer = await db
                 .CreateContainerIfNotExistsAsync(new ContainerProperties("handles", "/handle"), cancellationToken: ct)
+                .ConfigureAwait(false);
+
+            trustChainsContainer = await db
+                .CreateContainerIfNotExistsAsync(TrustChainsContainerProperties(), cancellationToken: ct)
                 .ConfigureAwait(false);
 
             ratePoliciesContainer = await db
@@ -248,6 +255,9 @@ public sealed partial class CosmosRelayStore : IRelayStore
                     DevicePublicKeys = new List<string> { devicePublicKey }
                 };
 
+                // A new registration starts without a trust chain, whatever an earlier holder of the name left.
+                await DeletePartitionItemsAsync(
+                    trustChainsContainer, new PartitionKey(handle), "SELECT c.id FROM c", ct).ConfigureAwait(false);
                 try
                 {
                     await handlesContainer
@@ -329,10 +339,15 @@ public sealed partial class CosmosRelayStore : IRelayStore
             }
         }
 
-        // Metadata-only cleanup: drop the handle's pending invites and rate policy, then remove the
-        // tombstoned registration. There are no payload partitions to purge.
+        // Metadata-only cleanup: drop the handle's pending invites, trust chain and rate policy, then remove
+        // the tombstoned registration. There are no payload partitions to purge.
         await DeletePartitionItemsAsync(
             invitesContainer,
+            new PartitionKey(handle),
+            "SELECT c.id FROM c",
+            ct).ConfigureAwait(false);
+        await DeletePartitionItemsAsync(
+            trustChainsContainer,
             new PartitionKey(handle),
             "SELECT c.id FROM c",
             ct).ConfigureAwait(false);
@@ -583,24 +598,6 @@ public sealed partial class CosmosRelayStore : IRelayStore
                 continue;
             }
         }
-    }
-
-    /// <inheritdoc />
-    public async Task<(IReadOnlyList<CustodyEntry>? Chain, string? Error)?> UpdateTrustChainAsync(
-        string handle,
-        Func<StoredHandle, (IReadOnlyList<CustodyEntry>? Chain, string? Error)> update,
-        CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(update);
-        (IReadOnlyList<CustodyEntry>? Chain, string? Error)? result = null;
-        // Optimistic concurrency: a concurrent append makes this re-read and decide again.
-        await MutateHandleAsync(NormalizeHandle(handle), doc =>
-        {
-            var decided = update(ToStored(doc));
-            result = decided;
-            if (decided.Chain is not null) doc.TrustChain = decided.Chain.ToList();
-        }, ct).ConfigureAwait(false);
-        return result;
     }
 
     public async Task SetDevicePushTokenAsync(
@@ -1187,7 +1184,6 @@ public sealed partial class CosmosRelayStore : IRelayStore
         AuthGeneration = doc.AuthGeneration,
         CustodyHead = doc.CustodyHead ?? "",
         CustodyAuthority = doc.CustodyAuthority,
-        TrustChain = doc.TrustChain is null ? Array.Empty<CustodyEntry>() : doc.TrustChain.ToArray(),
         DevicePublicKeys = doc.DevicePublicKeys is null ? new List<string>() : new List<string>(doc.DevicePublicKeys),
         RecoveryPublicKey = doc.RecoveryPublicKey,
         DeviceNames = doc.DeviceNames is null ? new Dictionary<string, string>() : new Dictionary<string, string>(doc.DeviceNames),
@@ -1253,9 +1249,13 @@ public sealed partial class CosmosRelayStore : IRelayStore
         [JsonPropertyName("custodyAuthority")]
         public CustodyEntry? CustodyAuthority { get; set; }
 
+        /// <summary>
+        /// The trust chain as Relays before the "trust-chains" container kept it. Read while it is here and kept by
+        /// every handle write until <see cref="TrustChainMigration"/> moves it; never written for a new chain.
+        /// </summary>
         [JsonPropertyName("trustChain")]
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-        public List<CustodyEntry>? TrustChain { get; set; }
+        public List<CustodyEntry>? LegacyTrustChain { get; set; }
 
         [JsonPropertyName("deleting")]
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]

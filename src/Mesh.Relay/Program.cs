@@ -19,6 +19,18 @@ using Mesh.Relay.Storage;
 using Mesh.Shared;
 using Microsoft.AspNetCore.SignalR;
 
+// A one-off command instead of the server: moves trust chains out of the handle records (TrustChainMigrationCommand).
+if (args.Length > 0 && args[0] == TrustChainMigrationCommand.Name)
+{
+    var commandConfiguration = WebApplication.CreateBuilder().Configuration;
+    Environment.ExitCode = await TrustChainMigrationCommand.RunAsync(
+        args[1..],
+        Config(commandConfiguration, "COSMOS_CONNECTION", "Cosmos:Connection"),
+        Config(commandConfiguration, "COSMOS_DB", "Cosmos:Database") ?? "mesh",
+        Console.Out);
+    return;
+}
+
 var builder = WebApplication.CreateBuilder(args);
 builder.Logging.AddFilter("Microsoft.AspNetCore.Hosting.Diagnostics", LogLevel.Warning);
 var clock = TimeProvider.System;
@@ -734,16 +746,16 @@ app.MapGet("/handles/{handle}", async (string handle) =>
 // Account trust chain (AccountTrust): public, like the device keys it vouches for.
 app.MapGet("/handles/{handle}/custody", async (string handle) =>
 {
-    var rec = await store.GetHandleAsync(Normalize(handle));
-    return rec is null ? Results.NotFound()
-        : Results.Ok(new AccountChainResponse(rec.Handle, rec.CurrentTrustChain(), rec.TrustChain.Count > 0));
+    if (await store.GetTrustChainAsync(Normalize(handle)) is not { } found) return Results.NotFound();
+    return Results.Ok(new AccountChainResponse(
+        found.Account.Handle, AccountChainRules.CurrentChain(found.Account, found.Chain), found.Chain.Count > 0));
 });
 
 // Appends one signed entry. Its signature is the authorization; AccountChainRules adds the relay's checks.
 app.MapPost("/handles/{handle}/custody", async (string handle, AccountChainAppendRequest request) =>
 {
     var key = Normalize(handle);
-    var result = await store.UpdateTrustChainAsync(key, account => AccountChainRules.Apply(account, request));
+    var result = await store.UpdateTrustChainAsync(key, (account, stored) => AccountChainRules.Apply(account, stored, request));
     if (result is null) return Results.NotFound();
     var (chain, error) = result.Value;
     return chain is null ? Results.BadRequest(new { error }) : Results.Ok(new AccountChainResponse(key, chain));
