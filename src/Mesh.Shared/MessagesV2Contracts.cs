@@ -320,6 +320,19 @@ public static class MessagePushProtocol
     /// <summary>The app's notification id for a message, so the app and the extension alert once between them.</summary>
     public static string StableId(string messageId) => "message:" + messageId;
 
+    /// <summary>APNs refuses collapse ids over 64 bytes.</summary>
+    public const int MaxCollapseIdBytes = 64;
+
+    /// <summary>
+    /// The push's APNs collapse id: the app's notification id for the message, so the iPhone shows the push and
+    /// the app's notification for the same message as one. The wake id stands in for ids too long for APNs.
+    /// </summary>
+    public static string CollapseId(string messageId, string wakeId)
+    {
+        var id = StableId(messageId);
+        return Encoding.UTF8.GetByteCount(id) <= MaxCollapseIdBytes ? id : wakeId;
+    }
+
     /// <summary>An inbox item's key: opaque, so the push does not tell Apple who sent the message.</summary>
     public static string InboxRef(string fromHandle, string messageId)
         => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(fromHandle + "|" + messageId)))[..40].ToLowerInvariant();

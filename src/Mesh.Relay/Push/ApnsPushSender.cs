@@ -114,7 +114,7 @@ public sealed class ApnsPushSender : IPushSender, IDisposable
         req.Headers.TryAddWithoutValidation("apns-topic", bundleId);
         req.Headers.TryAddWithoutValidation("apns-push-type", "alert");
         req.Headers.TryAddWithoutValidation("apns-priority", "10");
-        req.Headers.TryAddWithoutValidation("apns-collapse-id", push.WakeId);
+        req.Headers.TryAddWithoutValidation("apns-collapse-id", MessagePushProtocol.CollapseId(push.MessageId, push.WakeId));
         req.Headers.TryAddWithoutValidation("apns-expiration", DateTimeOffset.UtcNow
             .Add(MessagePushTimeToLive)
             .ToUnixTimeSeconds()
