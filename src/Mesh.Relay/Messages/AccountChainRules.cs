@@ -5,9 +5,9 @@ namespace Mesh.Relay.Messages;
 
 /// <summary>
 /// What the relay accepts into an account's trust chain (<see cref="AccountTrust"/>). Each entry's signature
-/// proves who added it; the relay adds that an added device must be one it lists, and that a new genesis may
-/// replace the chain only while no device has adopted it, when none of its signed devices is listed any more,
-/// or with a recovery-key proof.
+/// proves who added it; the relay adds that an added device must be one it lists, that a recovery-key change
+/// must name the recovery key it registered for the account, and that a new genesis may replace the chain only
+/// while no device has adopted it, when none of its signed devices is listed any more, or with a recovery-key proof.
 /// </summary>
 public static class AccountChainRules
 {
@@ -49,6 +49,10 @@ public static class AccountChainRules
         if (current.Count == 0) return (null, "no_chain");
         if (entry.Action == CustodyAction.AddDevice && !listed.Contains(entry.SubjectDeviceKey))
             return (null, "device_not_listed");
+        // Only the registered key can recover the account: another device's own key would just replace it.
+        if (entry.Action == CustodyAction.RekeyRecovery
+            && !string.Equals(entry.RecoveryPublicKey, account.RecoveryPublicKey, StringComparison.Ordinal))
+            return (null, "recovery_key_not_registered");
         var next = current.Append(entry).ToArray();
         var evaluated = AccountTrust.Evaluate(handle, next);
         return evaluated.Valid ? (next, null) : (null, evaluated.Error ?? "invalid_entry");
