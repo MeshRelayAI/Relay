@@ -11,6 +11,7 @@ using Mesh.Relay.Hub;
 using Mesh.Relay.LiveFaults;
 #endif
 using Mesh.Relay.Messages;
+using Mesh.Relay.OAuth;
 using Mesh.Relay.Push;
 using Mesh.Relay.Observability;
 using Mesh.Relay.Quota;
@@ -310,6 +311,9 @@ app.MapGet("/oauth/google/callback", (HttpContext context) =>
     var callback = "mesh://oauth/google" + QueryString.Create(values);
     return Results.Redirect(callback);
 });
+
+// Mesh's OAuth client document for remote MCP servers (Client ID Metadata Document).
+app.MapMcpClientMetadata();
 
 // ---- Metrics (aggregate counts only, no handles/PII) ----------------------
 // Unauthenticated read so ops can scrape it; exposes only process-wide totals + a live gauge.
