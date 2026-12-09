@@ -13,8 +13,19 @@ public static class McpClientMetadata
     public const string Route = "/oauth/mcp-client.json";
     public const string ClientName = "Mesh";
 
-    /// <summary>The phone return address (reverse-domain private-use scheme, RFC 8252).</summary>
+    /// <summary>
+    /// The phone app's return address (reverse-domain private-use scheme, RFC 8252), used as is by registered clients
+    /// and the owner's Client IDs. Sign-in servers refuse a client document that lists it, so the document lists
+    /// <see cref="ReturnPageUri"/> instead.
+    /// </summary>
     public const string PhoneRedirectUri = "net.meshrelay.mesh://oauth/mcp";
+
+    /// <summary>
+    /// Where phones return from a sign-in with this document: a Relay page that hands the reply straight to
+    /// <see cref="PhoneRedirectUri"/>.
+    /// </summary>
+    public const string ReturnPageUri = "https://meshrelay.net/oauth/mcp/callback";
+    public const string ReturnPageRoute = "/oauth/mcp/callback";
 
     /// <summary>
     /// Desktop return ports, tried in order. They sit above widened Windows ephemeral ranges (1024 to 15000) and
@@ -22,7 +33,8 @@ public static class McpClientMetadata
     /// </summary>
     public static IReadOnlyList<int> LoopbackPorts { get; } = [33418, 38291, 42813];
 
-    public static IReadOnlyList<string> RedirectUris { get; } = [.. LoopbackPorts.Select(LoopbackRedirectUri), PhoneRedirectUri];
+    /// <summary>Only https and loopback addresses: sign-in servers such as ElevenLabs refuse a document with any other.</summary>
+    public static IReadOnlyList<string> RedirectUris { get; } = [.. LoopbackPorts.Select(LoopbackRedirectUri), ReturnPageUri];
 
     public static string LoopbackRedirectUri(int port) => $"http://127.0.0.1:{port}/callback";
 

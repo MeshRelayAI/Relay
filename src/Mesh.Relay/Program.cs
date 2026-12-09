@@ -312,8 +312,10 @@ app.MapGet("/oauth/google/callback", (HttpContext context) =>
     return Results.Redirect(callback);
 });
 
-// Mesh's OAuth client document for remote MCP servers (Client ID Metadata Document).
+// Mesh's OAuth client document for remote MCP servers (Client ID Metadata Document), and the page phones return
+// to from a sign-in with it.
 app.MapMcpClientMetadata();
+app.MapMcpOAuthReturnPage();
 
 // ---- Metrics (aggregate counts only, no handles/PII) ----------------------
 // Unauthenticated read so ops can scrape it; exposes only process-wide totals + a live gauge.
